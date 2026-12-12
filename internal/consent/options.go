@@ -23,7 +23,7 @@ var (
 	ErrReservedParam    = errors.New("consent: --auth-param cannot set a reserved parameter")
 	ErrInsecureEndpoint = errors.New("consent: endpoint must use https")
 	ErrDiscovery        = errors.New("consent: discovery failed")
-	ErrResourceMismatch = errors.New("consent: resource metadata does not match --resource")
+	ErrResourceMismatch = errors.New("consent: resource metadata does not match credential.resource")
 	ErrIssuerMismatch   = errors.New("consent: authorization server metadata issuer does not match")
 	ErrRegistration     = errors.New("consent: client registration failed")
 	ErrRedirectURIs     = errors.New("consent: registered redirect_uris differ from the requested ones")
@@ -43,12 +43,15 @@ var reservedParams = []string{
 // Param is one extra authorization request parameter from --auth-param.
 type Param struct{ Key, Value string }
 
-// Options are the consent inputs, one field per CLI flag.
+// Options are the consent inputs. cmd fills them from the provider's config
+// (Instance is the provider name; Resource, ClientID, ClientSecret, Scopes and
+// TokenURL come from its credential) and the --register, --auth-url and
+// --auth-param flags; errors name those keys and flags.
 type Options struct {
 	Instance     string
 	Resource     string
 	ClientID     string
-	ClientSecret string // content of --client-secret-file, trimmed
+	ClientSecret string // content of credential.client_secret_file, trimmed
 	Scopes       []string
 	AuthParams   []Param
 	Register     bool
@@ -76,19 +79,19 @@ func ParseScopes(s string) []string {
 func (o Options) Validate() error {
 	switch {
 	case !config.ValidName(o.Instance):
-		return fmt.Errorf("%w: --instance is required and must be a valid instance name (letters, digits, '.', '_', '-'; up to 64)", ErrUsage)
+		return fmt.Errorf("%w: the provider name is required and must be valid (letters, digits, '.', '_', '-'; up to 64)", ErrUsage)
 	case o.Resource == "":
-		return fmt.Errorf("%w: --resource is required", ErrUsage)
+		return fmt.Errorf("%w: credential.resource is required", ErrUsage)
 	case o.Register && o.ClientID != "":
-		return fmt.Errorf("%w: --register and --client-id are mutually exclusive", ErrUsage)
+		return fmt.Errorf("%w: --register issues a new client, so it cannot also use credential.client_id", ErrUsage)
 	case !o.Register && o.ClientID == "":
-		return fmt.Errorf("%w: pass --client-id, or --register for dynamic client registration", ErrUsage)
+		return fmt.Errorf("%w: set credential.client_id, or pass --register for dynamic client registration", ErrUsage)
 	case o.ClientSecret != "" && o.Register:
-		return fmt.Errorf("%w: --client-secret-file cannot be used with --register", ErrUsage)
+		return fmt.Errorf("%w: credential.client_secret_file cannot be used with --register", ErrUsage)
 	case o.ClientSecret != "" && o.TokenURL == "":
 		// A client secret goes only to a token endpoint the operator named,
 		// never to one taken from discovered metadata (S8).
-		return fmt.Errorf("%w: --client-secret-file requires --token-url", ErrUsage)
+		return fmt.Errorf("%w: credential.client_secret_file requires credential.token_url", ErrUsage)
 	}
 	seen := map[string]bool{}
 	for _, p := range o.AuthParams {

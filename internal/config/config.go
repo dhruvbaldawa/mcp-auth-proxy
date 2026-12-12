@@ -132,6 +132,9 @@ type OAuth2 struct {
 	// CallbackPort is the loopback port the client's redirect URI was
 	// registered with (0 when unset); consent reuses it.
 	CallbackPort int
+	// Resource is the RFC 8707 resource sent at consent and on every refresh.
+	// Parse defaults it to the upstream all the provider's routes share.
+	Resource string
 }
 
 // Static configures a static credential injected as Header: Format.

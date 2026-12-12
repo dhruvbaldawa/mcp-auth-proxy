@@ -70,9 +70,16 @@ type Deps struct {
 	Logger *slog.Logger
 	// Now is the latency clock; nil means time.Now.
 	Now func() time.Time
-	// MaxConcurrent caps in-flight proxied requests; 0 means DefaultMaxConcurrent.
+	// MaxConcurrent caps in-flight proxied requests, and separately GET
+	// streams; 0 means DefaultMaxConcurrent.
 	MaxConcurrent int
+	// UserAgent is sent upstream on every request; "" means DefaultUserAgent.
+	UserAgent string
 }
+
+// DefaultUserAgent is sent upstream when Deps.UserAgent is empty; cmd sends
+// mcp-auth-proxy/<version>.
+const DefaultUserAgent = "mcp-auth-proxy"
 
 // New returns the handler serving providers. It fails when a provider lacks a
 // credential or inbound token, when two providers share an inbound token, or
@@ -97,6 +104,9 @@ func New(providers []Provider, d Deps) (http.Handler, error) {
 	}
 	if d.MaxConcurrent <= 0 {
 		d.MaxConcurrent = DefaultMaxConcurrent
+	}
+	if d.UserAgent == "" {
+		d.UserAgent = DefaultUserAgent
 	}
 
 	tokens := make(map[[sha256.Size]byte]string, len(providers))
@@ -132,7 +142,9 @@ func New(providers []Provider, d Deps) (http.Handler, error) {
 				gateHeaders,
 				capBody,
 			)
-			h = requireProvider(name, routed(rt.Prefix, d.Observer, h))
+			// routed runs first, so a cross-provider 401 is logged and
+			// observed with the route it targeted.
+			h = routed(rt.Prefix, d.Observer, requireProvider(name, h))
 			routes[rt.Prefix] = h
 			routes[rt.Prefix+"/"] = h
 		}

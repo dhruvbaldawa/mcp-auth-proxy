@@ -205,3 +205,35 @@ func TestLoadSecretsFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadSecretsStaticFailures(t *testing.T) {
+	cfg := mustParse(t, staticBase)
+	cases := []struct {
+		name, value, mention string
+		notExist             bool
+	}{
+		{"missing", "", "providers.t.credential.value_file", true},
+		{"empty", "", "value_file /run/secrets/key: file is empty", false},
+		{"whitespace only", " \t\r\n", "value_file /run/secrets/key: file is empty", false},
+		// A newline or control character in the value would split the injected header.
+		{"inner newline", fakeStatic + "\nX-Evil: 1", "value_file /run/secrets/key: secret must be a single line", false},
+		{"control char", fakeStatic + "\x1b", "value_file /run/secrets/key: secret must be a single line", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHygiene(t)
+			files := map[string]string{"/run/secrets/in": fakeInbound}
+			if !tc.notExist {
+				files["/run/secrets/key"] = tc.value
+			}
+			_, err := LoadSecrets(cfg, fakeFS(files))
+			if err == nil {
+				t.Fatal("LoadSecrets succeeded, want error")
+			}
+			h.Capture(err.Error())
+			if !strings.Contains(err.Error(), tc.mention) || errors.Is(err, fs.ErrNotExist) != tc.notExist {
+				t.Fatalf("error = %v, want one mentioning %q (not-exist %v)", err, tc.mention, tc.notExist)
+			}
+		})
+	}
+}

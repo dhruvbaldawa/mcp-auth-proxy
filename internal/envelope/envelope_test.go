@@ -16,6 +16,12 @@ import (
 
 const fakeToken = "1//fake-refresh-token-abc123"
 
+// Secret-looking values embedded in rejection cases; every error is checked for them.
+const (
+	fakeMemberSecret = "x-secret-value-5e1f"
+	fakeOtherToken   = "other-token-value-77c2"
+)
+
 const cfgYAML = `
 age_identity_file: /run/secrets/age.key
 providers:
@@ -56,7 +62,7 @@ func validEnvelope() Envelope {
 
 func hygiene(t *testing.T) *testutil.Hygiene {
 	h := testutil.NewHygiene(t)
-	h.Register(fakeToken)
+	h.Register(fakeToken, fakeMemberSecret, fakeOtherToken)
 	return h
 }
 
@@ -178,11 +184,11 @@ func TestDecodeRejections(t *testing.T) {
 		{"version missing", drop("v"), ErrUnsupportedVersion},
 		{"version string", set("v", `"1"`), ErrMalformed},
 		{"unknown kind", set("kind", `"mcp-auth-proxy/access-token"`), ErrUnknownKind},
-		{"client_secret member", build(base(), `"client_secret":"x-secret-value"`), ErrClientSecret},
-		{"client_secret other case", build(base(), `"Client_Secret":"x-secret-value"`), ErrClientSecret},
+		{"client_secret member", build(base(), `"client_secret":"`+fakeMemberSecret+`"`), ErrClientSecret},
+		{"client_secret other case", build(base(), `"Client_Secret":"`+fakeMemberSecret+`"`), ErrClientSecret},
 		{"unknown member", build(base(), `"audience":"x"`), ErrMalformed},
-		{"case-variant member", build(base(), `"Refresh_Token":"other"`), ErrMalformed},
-		{"duplicate member", build(base(), `"refresh_token":"other-token-value"`), ErrMalformed},
+		{"case-variant member", build(base(), `"Refresh_Token":"`+fakeOtherToken+`"`), ErrMalformed},
+		{"duplicate member", build(base(), `"refresh_token":"`+fakeOtherToken+`"`), ErrMalformed},
 		{"trailing data", build(base()) + " {}", ErrMalformed},
 		{"array", "[" + build(base()) + "]", ErrMalformed},
 		{"json string", `"` + fakeToken + `"`, ErrMalformed},
@@ -238,14 +244,40 @@ func TestDecodeAcceptsLoopbackHTTPTokenURL(t *testing.T) {
 
 func TestParseRawTokenRejections(t *testing.T) {
 	for _, in := range []string{"", "   \n", "has space-in-token-value", "tab\tin-token-value", "non-ascii-é-token-value"} {
-		if _, err := ParseRefreshTokenFile([]byte(in)); !errors.Is(err, ErrMalformedRawToken) {
-			t.Errorf("ParseRefreshTokenFile(%q) = %v, want ErrMalformedRawToken", in, err)
-		}
+		t.Run(fmt.Sprintf("%q", in), func(t *testing.T) {
+			h := testutil.NewHygiene(t)
+			if len(in) >= testutil.MinSecretLen {
+				h.Register(in)
+			}
+			_, err := ParseRefreshTokenFile([]byte(in))
+			if !errors.Is(err, ErrMalformedRawToken) {
+				t.Fatalf("ParseRefreshTokenFile = %v, want ErrMalformedRawToken", err)
+			}
+			h.Capture(err.Error())
+		})
 	}
-	h := testutil.NewHygiene(t)
-	h.Register("has space-in-token-value")
-	_, err := ParseRefreshTokenFile([]byte("has space-in-token-value"))
-	h.Capture(err.Error())
+}
+
+// TestSeqZeroIsOmitted pins the omitempty seq: a fresh grant (seq 0) encodes
+// without the member, and an envelope without it decodes as seq 0.
+func TestSeqZeroIsOmitted(t *testing.T) {
+	e := validEnvelope()
+	e.Seq = 0
+	b, err := Encode(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"seq"`) {
+		t.Fatalf("seq 0 encoded as a member: %s", strings.ReplaceAll(string(b), fakeToken, "<token>"))
+	}
+	got, err := Decode(b)
+	if err != nil || got.Seq != 0 {
+		t.Fatalf("Decode without seq = %d, %v", got.Seq, err)
+	}
+	e.Seq = 1
+	if b, _ = Encode(e); !strings.Contains(string(b), `"seq":1`) {
+		t.Fatal("seq 1 not encoded")
+	}
 }
 
 func TestCheckBinding(t *testing.T) {

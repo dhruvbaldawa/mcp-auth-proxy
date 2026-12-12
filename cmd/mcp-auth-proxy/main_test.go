@@ -18,7 +18,10 @@ func TestRunExitCodes(t *testing.T) {
 	}{
 		{"no subcommand", nil, exitUsage, []string{"Usage:"}},
 		{"unknown subcommand", []string{"bogus"}, exitUsage, []string{`unknown subcommand "bogus"`, "Usage:"}},
-		{"help", []string{"-h"}, exitOK, []string{"Usage:"}},
+		{"-h", []string{"-h"}, exitOK, []string{"Usage:"}},
+		{"-help", []string{"-help"}, exitOK, []string{"Usage:"}},
+		{"--help", []string{"--help"}, exitOK, []string{"Usage:"}},
+		{"help", []string{"help"}, exitOK, []string{"Usage:"}},
 		{"serve without flags", []string{"serve"}, exitUsage, []string{"--config is required"}},
 		{"consent without flags", []string{"consent"}, exitUsage, []string{"--config is required"}},
 	}
@@ -45,9 +48,15 @@ func TestUsageShowsVersion(t *testing.T) {
 	t.Cleanup(func() { version = old })
 	version = "v9.9.9-test"
 
-	var stderr bytes.Buffer
-	run(nil, &bytes.Buffer{}, &stderr)
-	if !strings.Contains(stderr.String(), "v9.9.9-test") {
-		t.Errorf("usage = %q, want it to contain the version", stderr.String())
+	for _, args := range [][]string{nil, {"--help"}} {
+		var stderr bytes.Buffer
+		code := run(args, &bytes.Buffer{}, &stderr)
+		want := exitUsage
+		if args != nil {
+			want = exitOK
+		}
+		if code != want || !strings.Contains(stderr.String(), "mcp-auth-proxy v9.9.9-test\n") {
+			t.Errorf("run(%q) = %d, usage %q; want %d and the version banner", args, code, stderr.String(), want)
+		}
 	}
 }

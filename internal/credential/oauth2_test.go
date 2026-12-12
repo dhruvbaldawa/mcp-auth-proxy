@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/oauth2"
+
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/config"
 )
 
@@ -56,12 +58,12 @@ func TestMintReuseAndRefreshAfterExpiry(t *testing.T) {
 	}
 
 	// The minted token is already expired: the next Apply refreshes once.
-	hdr, gen, err := applyHeader(t, s)
+	hdr, gen, err := applyHeader(s)
 	if err != nil || hdr != "Bearer "+accessToken(2) || gen != 2 {
 		t.Fatalf("Apply after expiry: gen=%d err=%v header ok=%v", gen, hn.capture(err), hdr == "Bearer "+accessToken(2))
 	}
 	for range 5 {
-		hdr, gen, err = applyHeader(t, s)
+		hdr, gen, err = applyHeader(s)
 		if err != nil || hdr != "Bearer "+accessToken(2) || gen != 2 {
 			t.Fatalf("reuse: gen=%d err=%v", gen, hn.capture(err))
 		}
@@ -73,8 +75,10 @@ func TestMintReuseAndRefreshAfterExpiry(t *testing.T) {
 	if !slices.Equal(refreshes, []string{ClassOK, ClassOK}) || len(rotations) != 0 || !slices.Equal(readies, []bool{true}) {
 		t.Fatalf("observer: refreshes=%v rotations=%v readies=%v", refreshes, rotations, readies)
 	}
-	if !slices.Contains(s.Needles(), accessToken(2)) || !slices.Contains(s.Needles(), fakeRefresh) || !slices.Contains(s.Needles(), fakeClientSecret) {
-		t.Fatal("Needles is missing the current access token, refresh token or client secret")
+	for _, want := range []string{accessToken(2), accessToken(1), fakeRefresh, fakeClientSecret} {
+		if !slices.Contains(s.Needles(), want) {
+			t.Fatal("Needles is missing the current or previous access token, the refresh token or the client secret")
+		}
 	}
 	if !strings.Contains(hn.h.Output(), "token refreshed") {
 		t.Fatal("expected a refresh log line")
@@ -210,7 +214,7 @@ func TestInvalidGrantIsTerminal(t *testing.T) {
 	if s.Ready() {
 		t.Fatal("ready after invalid_grant")
 	}
-	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrInvalidGrant) {
+	if _, _, err := applyHeader(s); !errors.Is(hn.capture(err), ErrInvalidGrant) {
 		t.Fatalf("Apply error = %v, want ErrInvalidGrant", err)
 	}
 	if err := hn.capture(s.ForceRefresh(context.Background(), 0)); !errors.Is(err, ErrInvalidGrant) {
@@ -243,7 +247,7 @@ func TestForcedInvalidGrantStopsApply(t *testing.T) {
 	if err := hn.capture(s.ForceRefresh(context.Background(), 1)); !errors.Is(err, ErrInvalidGrant) {
 		t.Fatalf("ForceRefresh = %v, want ErrInvalidGrant", err)
 	}
-	hdr, _, err := applyHeader(t, s)
+	hdr, _, err := applyHeader(s)
 	if !errors.Is(hn.capture(err), ErrInvalidGrant) || hdr != "" {
 		t.Fatalf("Apply after forced invalid_grant: err=%v header set=%v", err, hdr != "")
 	}
@@ -269,18 +273,26 @@ func TestRotation(t *testing.T) {
 			})
 			var mu sync.Mutex
 			var rotated []string
+			var underLock []bool
+			var s *OAuth2
 			d := hn.deps(nil)
 			d.OnRotate = func(tok string) error {
 				mu.Lock()
 				defer mu.Unlock()
 				rotated = append(rotated, tok)
+				// The hook runs under the refresh lock (S6), so it can't be taken here.
+				locked := !s.mu.TryLock()
+				if !locked {
+					s.mu.Unlock()
+				}
+				underLock = append(underLock, locked)
 				return persistErr
 			}
-			s := NewOAuth2(oauthConfig(ep.srv.URL, config.AuthStyleAuto), fakeClientSecret, fakeRefresh, d)
+			s = NewOAuth2(oauthConfig(ep.srv.URL, config.AuthStyleAuto), fakeClientSecret, fakeRefresh, d)
 			if err := hn.capture(s.Mint(context.Background())); err != nil {
 				t.Fatalf("Mint: %v", err)
 			}
-			if _, _, err := applyHeader(t, s); err != nil {
+			if _, _, err := applyHeader(s); err != nil {
 				t.Fatalf("Apply: %v", hn.capture(err))
 			}
 			reqs := ep.requests()
@@ -295,16 +307,21 @@ func TestRotation(t *testing.T) {
 			if len(rotated) != 1 || rotated[0] != rotatedToken(1) {
 				t.Fatalf("OnRotate calls = %d, want exactly 1 with the new token", len(rotated))
 			}
+			if !slices.Equal(underLock, []bool{true}) {
+				t.Fatal("OnRotate ran without the refresh lock held")
+			}
 			_, rotations, _ := hn.rec.snapshot()
 			if !slices.Equal(rotations, []bool{persistErr == nil}) {
 				t.Fatalf("observer rotations = %v", rotations)
 			}
+			// The retired refresh token may still work upstream, so it stays a needle.
 			n := s.Needles()
-			if !slices.Contains(n, rotatedToken(1)) || slices.Contains(n, fakeRefresh) {
-				t.Fatal("Needles must hold the rotated refresh token and not the retired one")
+			if !slices.Contains(n, rotatedToken(1)) || !slices.Contains(n, fakeRefresh) {
+				t.Fatal("Needles must hold the rotated and the retired refresh token")
 			}
-			if !strings.Contains(hn.h.Output(), "refresh token rotated") {
-				t.Fatal("expected a rotation warning")
+			// The rotation handler (OnRotate) logs rotations, once each, with their seq.
+			if strings.Contains(hn.h.Output(), "rotated") {
+				t.Fatal("the credential logged the rotation; only OnRotate's handler may")
 			}
 		})
 	}
@@ -325,7 +342,7 @@ func TestConcurrentApplyCollapsesToOneRequest(t *testing.T) {
 	for range 50 {
 		wg.Go(func() {
 			<-start
-			hdr, gen, err := applyHeader(t, s)
+			hdr, gen, err := applyHeader(s)
 			if err != nil || gen != 1 || hdr != "Bearer "+accessToken(1) {
 				bad.Add(1)
 			}
@@ -353,7 +370,7 @@ func TestForcedRefreshGatedByGenerationAndRate(t *testing.T) {
 	if err := hn.capture(s.Mint(context.Background())); err != nil {
 		t.Fatalf("Mint: %v", err)
 	}
-	_, gen, err := applyHeader(t, s)
+	_, gen, err := applyHeader(s)
 	if err != nil || gen != 1 {
 		t.Fatalf("Apply: gen=%d err=%v", gen, hn.capture(err))
 	}
@@ -386,7 +403,7 @@ func TestForcedRefreshGatedByGenerationAndRate(t *testing.T) {
 	}
 
 	// Apply now uses the forced token, even though the old one had not expired.
-	hdr, gen, err := applyHeader(t, s)
+	hdr, gen, err := applyHeader(s)
 	if err != nil || gen != 2 || hdr != "Bearer "+accessToken(2) {
 		t.Fatalf("Apply after force: gen=%d err=%v", gen, hn.capture(err))
 	}
@@ -489,7 +506,7 @@ func TestConcurrentApplyCollapsesFailedRefresh(t *testing.T) {
 			for range callers {
 				wg.Go(func() {
 					<-start
-					switch hdr, _, err := applyHeader(t, s); {
+					switch hdr, _, err := applyHeader(s); {
 					case errors.Is(hn.capture(err), tc.want) && hdr == "":
 						classErr.Add(1)
 					default:
@@ -539,12 +556,12 @@ func TestFailedRefreshBackoff(t *testing.T) {
 	if err := hn.capture(s.Mint(context.Background())); err != nil {
 		t.Fatalf("Mint: %v", err)
 	}
-	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrOAuthError) {
+	if _, _, err := applyHeader(s); !errors.Is(hn.capture(err), ErrOAuthError) {
 		t.Fatalf("Apply = %v, want ErrOAuthError", err)
 	}
 
 	hn.clock.Advance(MinFailureBackoff - time.Millisecond)
-	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrOAuthError) {
+	if _, _, err := applyHeader(s); !errors.Is(hn.capture(err), ErrOAuthError) {
 		t.Fatalf("Apply within backoff = %v, want ErrOAuthError", err)
 	}
 	if err := hn.capture(s.Mint(context.Background())); !errors.Is(err, ErrOAuthError) {
@@ -555,12 +572,18 @@ func TestFailedRefreshBackoff(t *testing.T) {
 	}
 
 	hn.clock.Advance(time.Millisecond)
-	hdr, gen, err := applyHeader(t, s)
+	hdr, gen, err := applyHeader(s)
 	if err != nil || hdr != "Bearer "+accessToken(3) || gen != 2 {
 		t.Fatalf("Apply after backoff: gen=%d err=%v", gen, hn.capture(err))
 	}
 	if ep.count() != 3 || !s.Ready() {
 		t.Fatalf("after backoff: requests=%d ready=%v, want 3 true", ep.count(), s.Ready())
+	}
+	// A transient failure does not retire the refresh token: the retry after
+	// the backoff resends the same one (S6 allows it once per backoff window).
+	reqs := ep.requests()
+	if reqs[1].form.Get("refresh_token") != fakeRefresh || reqs[2].form.Get("refresh_token") != fakeRefresh {
+		t.Fatal("the retry after a transient failure did not resend the same refresh token")
 	}
 	_, _, readies := hn.rec.snapshot()
 	if !slices.Equal(readies, []bool{true, false, true}) {
@@ -651,13 +674,13 @@ func TestBackoffGrowsAndCapsOnConsecutiveFailures(t *testing.T) {
 			ep, tokenURL := newTimedEndpoint(t, hn.clock, tc.fail)
 			s := NewOAuth2(oauthConfig(tokenURL, config.AuthStyleAuto), fakeClientSecret, fakeRefresh, hn.deps(nil))
 
-			if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), tc.want) {
+			if _, _, err := applyHeader(s); !errors.Is(hn.capture(err), tc.want) {
 				t.Fatalf("first Apply = %v, want %v", err, tc.want)
 			}
 			for k := range rounds {
 				hn.clock.Advance(wantGaps[k] - time.Millisecond)
 				before := len(ep.requestTimes())
-				hdr, _, err := applyHeader(t, s)
+				hdr, _, err := applyHeader(s)
 				if !errors.Is(hn.capture(err), tc.want) || hdr != "" {
 					t.Fatalf("round %d: Apply inside backoff = %v (header set %v), want %v", k, err, hdr != "", tc.want)
 				}
@@ -668,7 +691,7 @@ func TestBackoffGrowsAndCapsOnConsecutiveFailures(t *testing.T) {
 					t.Fatalf("round %d: %d token requests inside backoff, want 0", k, got-before)
 				}
 				hn.clock.Advance(time.Millisecond)
-				if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), tc.want) {
+				if _, _, err := applyHeader(s); !errors.Is(hn.capture(err), tc.want) {
 					t.Fatalf("round %d: Apply after backoff = %v, want %v", k, err, tc.want)
 				}
 				if got := len(ep.requestTimes()); got != before+1 {
@@ -718,28 +741,28 @@ func TestSuccessResetsBackoff(t *testing.T) {
 	// Three failures build the backoff up to 20s.
 	for _, wait := range []time.Duration{0, 5 * time.Second, 10 * time.Second} {
 		hn.clock.Advance(wait)
-		if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrOAuthError) {
+		if _, _, err := applyHeader(s); !errors.Is(hn.capture(err), ErrOAuthError) {
 			t.Fatalf("Apply = %v, want ErrOAuthError", err)
 		}
 	}
 	hn.clock.Advance(20 * time.Second)
-	if hdr, gen, err := applyHeader(t, s); err != nil || hdr != "Bearer "+accessToken(4) || gen != 1 {
+	if hdr, gen, err := applyHeader(s); err != nil || hdr != "Bearer "+accessToken(4) || gen != 1 {
 		t.Fatalf("Apply after 20s: gen=%d err=%v", gen, hn.capture(err))
 	}
 	// The token is already expired, so this Apply refreshes again and fails.
-	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrOAuthError) {
+	if _, _, err := applyHeader(s); !errors.Is(hn.capture(err), ErrOAuthError) {
 		t.Fatalf("Apply = %v, want ErrOAuthError", err)
 	}
 
 	hn.clock.Advance(MinFailureBackoff - time.Millisecond)
-	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrOAuthError) {
+	if _, _, err := applyHeader(s); !errors.Is(hn.capture(err), ErrOAuthError) {
 		t.Fatalf("Apply inside the reset backoff = %v, want ErrOAuthError", err)
 	}
 	if got := len(ep.requestTimes()); got != 5 {
 		t.Fatalf("token requests = %d, want 5", got)
 	}
 	hn.clock.Advance(time.Millisecond)
-	if hdr, gen, err := applyHeader(t, s); err != nil || hdr != "Bearer "+accessToken(6) || gen != 2 {
+	if hdr, gen, err := applyHeader(s); err != nil || hdr != "Bearer "+accessToken(6) || gen != 2 {
 		t.Fatalf("Apply 5s after the failure that followed a success: gen=%d err=%v", gen, hn.capture(err))
 	}
 	times := ep.requestTimes()
@@ -760,15 +783,15 @@ func TestInvalidGrantAfterTransientFailuresIsTerminal(t *testing.T) {
 		respondJSON(w, http.StatusBadRequest, `{"error":"invalid_grant"}`)
 	})
 	s := NewOAuth2(oauthConfig(tokenURL, config.AuthStyleAuto), fakeClientSecret, fakeRefresh, hn.deps(nil))
-	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrOAuthError) {
+	if _, _, err := applyHeader(s); !errors.Is(hn.capture(err), ErrOAuthError) {
 		t.Fatalf("Apply = %v, want ErrOAuthError", err)
 	}
 	hn.clock.Advance(MinFailureBackoff)
-	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrInvalidGrant) {
+	if _, _, err := applyHeader(s); !errors.Is(hn.capture(err), ErrInvalidGrant) {
 		t.Fatalf("Apply = %v, want ErrInvalidGrant", err)
 	}
 	hn.clock.Advance(10 * MaxFailureBackoff)
-	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrInvalidGrant) {
+	if _, _, err := applyHeader(s); !errors.Is(hn.capture(err), ErrInvalidGrant) {
 		t.Fatalf("Apply long after invalid_grant = %v, want ErrInvalidGrant", err)
 	}
 	if err := hn.capture(s.Mint(context.Background())); !errors.Is(err, ErrInvalidGrant) {
@@ -799,17 +822,18 @@ func TestWaiterSharesFailureAfterBackoff(t *testing.T) {
 
 	// Hold the refresh lock so every caller queues on it, then fail one
 	// attempt and let the backoff run out before releasing the lock.
+	queued := queueSignal(s, callers)
 	s.mu.Lock()
 	var wg sync.WaitGroup
 	var classErr atomic.Int32
 	for range callers {
 		wg.Go(func() {
-			if _, _, err := applyHeader(t, s); errors.Is(hn.capture(err), ErrOAuthError) {
+			if _, _, err := applyHeader(s); errors.Is(hn.capture(err), ErrOAuthError) {
 				classErr.Add(1)
 			}
 		})
 	}
-	time.Sleep(100 * time.Millisecond) // let every caller reach mu
+	<-queued // every caller has read attempts and is about to wait on mu
 	if err := hn.capture(s.refreshLocked(false)); !errors.Is(err, ErrOAuthError) {
 		s.mu.Unlock()
 		t.Fatalf("refreshLocked = %v, want ErrOAuthError", err)
@@ -846,18 +870,19 @@ func TestWaiterAfterSuccessIgnoresOldFailure(t *testing.T) {
 	if err := hn.capture(s.Mint(context.Background())); err != nil {
 		t.Fatalf("Mint: %v", err)
 	}
-	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrOAuthError) {
+	if _, _, err := applyHeader(s); !errors.Is(hn.capture(err), ErrOAuthError) {
 		t.Fatalf("Apply = %v, want ErrOAuthError", err)
 	}
 	hn.clock.Advance(MinFailureBackoff)
 
+	queued := queueSignal(s, 1)
 	s.mu.Lock()
 	errs := make(chan error, 1)
 	go func() {
-		_, _, err := applyHeader(t, s)
+		_, _, err := applyHeader(s)
 		errs <- err
 	}()
-	time.Sleep(100 * time.Millisecond) // let the caller reach mu
+	<-queued // the caller has read attempts and is about to wait on mu
 	if err := hn.capture(s.refreshLocked(false)); err != nil {
 		s.mu.Unlock()
 		t.Fatalf("refreshLocked: %v", err)
@@ -868,6 +893,164 @@ func TestWaiterAfterSuccessIgnoresOldFailure(t *testing.T) {
 	}
 	if ep.count() != 4 {
 		t.Fatalf("token requests = %d, want 4", ep.count())
+	}
+}
+
+// queueSignal returns a channel closed once n callers of s's token path have
+// read the attempt counter and are about to take the refresh lock.
+func queueSignal(s *OAuth2, n int32) <-chan struct{} {
+	done := make(chan struct{})
+	var seen atomic.Int32
+	s.beforeLock = func() {
+		if seen.Add(1) == n {
+			close(done)
+		}
+	}
+	return done
+}
+
+// Every refresh carries the configured RFC 8707 resource; without one, none is sent.
+func TestRefreshSendsResource(t *testing.T) {
+	for _, resource := range []string{"https://mcp.example.com/mcp", ""} {
+		t.Run(fmt.Sprintf("resource %q", resource), func(t *testing.T) {
+			hn := newHarness(t)
+			hn.registerTokens(2)
+			ep := newEndpoint(t, func(n int, _ tokenRequest) (int, string) {
+				return http.StatusOK, tokenJSON(accessToken(n), 1, rotatedToken(n))
+			})
+			for _, style := range []config.AuthStyle{config.AuthStyleHeader, config.AuthStyleParams} {
+				c := oauthConfig(ep.srv.URL, style)
+				c.Resource = resource
+				s := NewOAuth2(c, fakeClientSecret, fakeRefresh, hn.deps(nil))
+				if err := hn.capture(s.Mint(context.Background())); err != nil {
+					t.Fatalf("Mint: %v", err)
+				}
+			}
+			for i, r := range ep.requests() {
+				if got := r.form["resource"]; (resource == "" && got != nil) || (resource != "" && !slices.Equal(got, []string{resource})) {
+					t.Fatalf("request %d resource = %q, want %q", i, got, resource)
+				}
+				if r.form.Get("grant_type") != "refresh_token" || r.form.Get("refresh_token") != fakeRefresh {
+					t.Fatalf("request %d lost its grant fields", i)
+				}
+			}
+		})
+	}
+}
+
+// formParam's errors are fixed text: the body it failed to parse holds the refresh token.
+func TestFormParamErrorsQuoteNothing(t *testing.T) {
+	hn := newHarness(t)
+	body := "refresh_token=" + fakeRefresh + "%zz"
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://oauth.example/token", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := (formParam{key: "resource", value: "x"}).RoundTrip(req)
+	if res != nil {
+		_ = res.Body.Close()
+	}
+	if !errors.Is(hn.capture(err), errFormBody) {
+		t.Fatalf("RoundTrip = %v, want errFormBody", err)
+	}
+}
+
+// A token client without a timeout gets DefaultTokenTimeout, so a hung token
+// endpoint can't hold the refresh lock forever; the caller's client is not modified.
+func TestZeroClientTimeoutIsClamped(t *testing.T) {
+	hn := newHarness(t)
+	given := &http.Client{}
+	s := NewOAuth2(oauthConfig("https://oauth.example/token", config.AuthStyleAuto), "", fakeRefresh, hn.deps(given))
+	used, ok := s.ctx.Value(oauth2.HTTPClient).(*http.Client)
+	if !ok || used.Timeout != DefaultTokenTimeout {
+		t.Fatalf("token client timeout = %v, want %v", used.Timeout, DefaultTokenTimeout)
+	}
+	if given.Timeout != 0 || given.Transport != nil {
+		t.Fatal("NewOAuth2 modified the caller's client")
+	}
+}
+
+// A forced refresh that fails (not invalid_grant) stops serving the access
+// token the upstream just rejected, uses up the force slot, and feeds the
+// backoff: Apply and ForceRefresh inside it send nothing. A later success
+// resets everything.
+func TestFailedForcedRefresh(t *testing.T) {
+	hn := newHarness(t)
+	hn.registerTokens(3)
+	ep := newEndpoint(t, func(n int, _ tokenRequest) (int, string) {
+		if n == 2 {
+			return http.StatusServiceUnavailable, `{"error":"temporarily_unavailable"}`
+		}
+		return http.StatusOK, tokenJSON(accessToken(n), 3600, "")
+	})
+	s := NewOAuth2(oauthConfig(ep.srv.URL, config.AuthStyleAuto), fakeClientSecret, fakeRefresh, hn.deps(nil))
+	if err := hn.capture(s.Mint(context.Background())); err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	_, gen, err := applyHeader(s)
+	if err != nil || gen != 1 {
+		t.Fatalf("Apply: gen=%d err=%v", gen, hn.capture(err))
+	}
+
+	if err := s.ForceRefresh(context.Background(), gen); !errors.Is(hn.capture(err), ErrOAuthError) {
+		t.Fatalf("forced refresh = %v, want ErrOAuthError", err)
+	}
+	// accessToken(1) is still unexpired, but the upstream rejected it.
+	if hdr, _, err := applyHeader(s); !errors.Is(hn.capture(err), ErrOAuthError) || hdr != "" {
+		t.Fatalf("Apply after a failed force = %v (header set %v), want ErrOAuthError and no header", err, hdr != "")
+	}
+	if !slices.Contains(s.Needles(), accessToken(1)) {
+		t.Fatal("the dropped access token must stay a needle")
+	}
+	// Inside the backoff a force sends nothing and does not use up the slot.
+	hn.clock.Advance(MinFailureBackoff - time.Millisecond)
+	if err := s.ForceRefresh(context.Background(), gen); !errors.Is(hn.capture(err), ErrOAuthError) {
+		t.Fatalf("force inside backoff = %v, want ErrOAuthError", err)
+	}
+	if ep.count() != 2 {
+		t.Fatalf("token requests = %d inside the backoff, want 2", ep.count())
+	}
+	// After the backoff Apply refreshes; the earlier failed force still holds the slot.
+	hn.clock.Advance(time.Millisecond)
+	hdr, gen, err := applyHeader(s)
+	if err != nil || gen != 2 || hdr != "Bearer "+accessToken(3) {
+		t.Fatalf("Apply after backoff: gen=%d err=%v", gen, hn.capture(err))
+	}
+	if err := s.ForceRefresh(context.Background(), gen); !errors.Is(err, ErrForceRateLimited) {
+		t.Fatalf("force within ForceInterval of the failed one = %v, want ErrForceRateLimited", hn.capture(err))
+	}
+	if ep.count() != 3 {
+		t.Fatalf("token requests = %d, want 3", ep.count())
+	}
+	refreshes, _, _ := hn.rec.snapshot()
+	if !slices.Equal(refreshes, []string{ClassOK, ClassOAuthError + "/forced", ClassOK}) {
+		t.Fatalf("observer refreshes = %v", refreshes)
+	}
+}
+
+// Needles keeps the most recent maxRetired superseded values and drops older ones.
+func TestNeedlesBoundRetiredValues(t *testing.T) {
+	const refreshes = maxRetired + 2
+	hn := newHarness(t)
+	hn.registerTokens(refreshes)
+	ep := newEndpoint(t, func(n int, _ tokenRequest) (int, string) {
+		return http.StatusOK, tokenJSON(accessToken(n), 1, rotatedToken(n))
+	})
+	s := NewOAuth2(oauthConfig(ep.srv.URL, config.AuthStyleAuto), "", fakeRefresh, hn.deps(nil))
+	for range refreshes {
+		if err := hn.capture(s.Mint(context.Background())); err != nil {
+			t.Fatalf("Mint: %v", err)
+		}
+	}
+	n := s.Needles()
+	// Each refresh after the first retires one access and one refresh token.
+	for _, want := range []string{accessToken(refreshes), rotatedToken(refreshes), accessToken(refreshes - 1), rotatedToken(refreshes - 1)} {
+		if !slices.Contains(n, want) {
+			t.Fatal("Needles lost a current or recently retired value")
+		}
+	}
+	if len(n) != 2+maxRetired || slices.Contains(n, fakeRefresh) {
+		t.Fatalf("Needles has %d values, want %d with the oldest dropped", len(n), 2+maxRetired)
 	}
 }
 

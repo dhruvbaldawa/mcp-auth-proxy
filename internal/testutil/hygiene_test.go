@@ -49,8 +49,12 @@ func TestLeaksCleanOutput(t *testing.T) {
 // be observed without failing this test.
 type recordingTB struct {
 	testing.TB
-	msgs []string
+	msgs     []string
+	cleanups []func()
 }
+
+// Cleanup records f instead of handing it to the real test.
+func (r *recordingTB) Cleanup(f func()) { r.cleanups = append(r.cleanups, f) }
 
 func (r *recordingTB) Helper() {}
 func (r *recordingTB) Errorf(format string, args ...any) {
@@ -68,5 +72,19 @@ func TestAssertCleanFailsWithoutPrintingSecret(t *testing.T) {
 	}
 	if strings.Contains(rec.msgs[0], "fake-secret-LEAK-0005") {
 		t.Fatal("AssertClean's failure message contains the secret")
+	}
+}
+
+func TestNewHygieneAssertsAtCleanup(t *testing.T) {
+	rec := &recordingTB{TB: t}
+	h := NewHygiene(rec)
+	h.Register("fake-secret-CLEANUP-0006")
+	h.Capture("leaked: fake-secret-CLEANUP-0006")
+	if len(rec.cleanups) != 1 {
+		t.Fatalf("NewHygiene registered %d cleanups, want 1", len(rec.cleanups))
+	}
+	rec.cleanups[0]()
+	if len(rec.msgs) != 1 {
+		t.Fatalf("cleanup reported %d failures, want 1", len(rec.msgs))
 	}
 }

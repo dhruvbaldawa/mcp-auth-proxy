@@ -27,6 +27,7 @@ providers:
       client_id: "892874869434-....apps.googleusercontent.com"   # not secret
       client_secret_file: /run/secrets/google_client_secret
       refresh_token_file: /run/secrets/google_seed   # optional seed
+      resource: https://gmailmcp.googleapis.com/mcp/v1  # routes differ, so name one
       scopes:
         - https://www.googleapis.com/auth/gmail.readonly
         - https://www.googleapis.com/auth/calendar.events.readonly
@@ -113,6 +114,12 @@ func TestParseMultiProviderExample(t *testing.T) {
 		o.AuthStyle != AuthStyleAuto || len(o.Scopes) != 2 || o.CallbackPort != 0 {
 		t.Fatalf("oauth2 = %+v", o)
 	}
+	if o.Resource != "https://gmailmcp.googleapis.com/mcp/v1" {
+		t.Fatalf("google resource = %q, want the explicit one", o.Resource)
+	}
+	if todoist.Credential.OAuth2.Resource != "https://ai.todoist.net/mcp" {
+		t.Fatalf("todoist resource = %q, want its single upstream", todoist.Credential.OAuth2.Resource)
+	}
 	if todoist.Credential.OAuth2.CallbackPort != 53682 || todoist.Credential.OAuth2.RefreshTokenFile != "" {
 		t.Fatalf("todoist oauth2 = %+v", todoist.Credential.OAuth2)
 	}
@@ -192,6 +199,13 @@ func TestParseDefaultsAndOptions(t *testing.T) {
 		if cfg.Providers[0].Credential.OAuth2.AuthStyle != style {
 			t.Fatalf("auth_style = %q, want %q", cfg.Providers[0].Credential.OAuth2.AuthStyle, style)
 		}
+	}
+
+	// Two routes sharing one upstream default the resource to it.
+	cfg = mustParse(t, strings.Replace(minimal, "        upstream: https://mcp.example.com/mcp",
+		"        upstream: https://mcp.example.com/mcp\n      - prefix: /b\n        upstream: https://mcp.example.com/mcp", 1))
+	if got := cfg.Providers[0].Credential.OAuth2.Resource; got != "https://mcp.example.com/mcp" {
+		t.Fatalf("shared-upstream resource = %q", got)
 	}
 
 	// client_id may be absent until consent --register issues one.
@@ -274,7 +288,7 @@ func TestParseRejections(t *testing.T) {
 		{"unknown nested key", withRoute("        allow_tool: [x]"), ErrUnknownKey, "allow_tool"},
 		{"unknown credential key", withCred("      audience: x"), ErrUnknownKey, "audience"},
 		{"removed allow_all_tools", withRoute("        allow_all_tools: true"), ErrUnknownKey, "allow_all_tools"},
-		{"bad listen", minimal + "listen: nope\n", ErrInvalid, "listen"},
+		{"bad listen", minimal + "listen: nope\n", ErrInvalid, "listen must be host:port"},
 		{"relative state_dir", minimal + "state_dir: state\n", ErrInvalid, "state_dir"},
 		{"unclean state_dir", minimal + "state_dir: /var/lib/../x\n", ErrInvalid, "state_dir"},
 		{"no providers", "providers: []\n", ErrInvalid, "at least one provider"},
@@ -282,7 +296,7 @@ func TestParseRejections(t *testing.T) {
 
 		// Providers.
 		{"missing name", strings.Replace(minimal, "  - name: t\n    inbound", "  - inbound", 1), ErrInvalid, "providers[0].name is required"},
-		{"bad name", strings.Replace(minimal, "name: t", "name: ../evil", 1), ErrInvalid, "providers[0].name"},
+		{"bad name", strings.Replace(minimal, "name: t", "name: ../evil", 1), ErrInvalid, "providers[0].name is required and must match"},
 		{"duplicate provider name", secondProvider(minimal, "t", "/run/secrets/in2", "/b"), ErrInvalid, "providers[1].name t duplicates providers[0].name"},
 		{"duplicate provider name folded", secondProvider(minimal, "T", "/run/secrets/in2", "/b"), ErrInvalid, "duplicates"},
 		{"missing inbound_token_file", strings.Replace(minimal, "    inbound_token_file: /run/secrets/in\n", "", 1), ErrInvalid, "providers[0].inbound_token_file is required"},
@@ -305,7 +319,15 @@ func TestParseRejections(t *testing.T) {
 		{"static missing value_file", strings.Replace(staticBase, "      value_file: /run/secrets/key\n", "", 1), ErrInvalid, "value_file"},
 		{"static format without placeholder", withStatic("      format: Bearer"), ErrInvalid, "{{value}}"},
 		{"static format with newline", withStatic("      format: \"Bearer {{value}}\\r\\nX-Evil: 1\""), ErrInvalid, "control"},
-		{"static bad header", withStatic("      header: \"X Api\""), ErrInvalid, "header"},
+		{"static bad header", withStatic("      header: \"X Api\""), ErrInvalid, "header is not a valid header name"},
+		{"resource on static", withStatic("      resource: https://a.example.com/mcp"), ErrInvalid, "credential.resource is not valid for type static"},
+		{"http resource", withCred("      resource: http://mcp.example.com/mcp"), ErrInsecureURL, "providers[0].credential.resource must use https"},
+		{"routes with different upstreams need resource", secondRoute("/b"), ErrInvalid, "providers[0].credential.resource is required when the provider's routes have different upstreams"},
+		{"relative age_identity_file", strings.Replace(minimal, "age_identity_file: /run/secrets/age.key", "age_identity_file: age.key", 1), ErrInvalid, "age_identity_file must be an absolute path"},
+		{"relative inbound_token_file", strings.Replace(minimal, "inbound_token_file: /run/secrets/in", "inbound_token_file: in", 1), ErrInvalid, "providers[0].inbound_token_file must be an absolute path"},
+		{"relative client_secret_file", withCred("      client_secret_file: cs"), ErrInvalid, "providers[0].credential.client_secret_file must be an absolute path"},
+		{"relative refresh_token_file", withCred("      refresh_token_file: rt"), ErrInvalid, "providers[0].credential.refresh_token_file must be an absolute path"},
+		{"relative value_file", strings.Replace(staticBase, "value_file: /run/secrets/key", "value_file: key", 1), ErrInvalid, "providers[0].credential.value_file must be an absolute path"},
 
 		// Tools and methods.
 		{"star in allow_tools", withRoute(`        allow_tools: ["*"]`), ErrInvalid, "omit allow_tools"},
@@ -335,12 +357,12 @@ func TestParseRejections(t *testing.T) {
 		{"nested prefix", secondRoute("/a/b"), ErrRouteConflict, "overlaps"},
 		{"shadows healthz", secondRoute("/healthz"), ErrRouteConflict, "/healthz"},
 		{"under readyz", secondRoute("/readyz/x"), ErrRouteConflict, "/readyz"},
-		{"root prefix", strings.Replace(minimal, "prefix: /a", "prefix: /", 1), ErrInvalid, "prefix"},
-		{"trailing slash", strings.Replace(minimal, "prefix: /a", "prefix: /a/", 1), ErrInvalid, "prefix"},
-		{"double slash", strings.Replace(minimal, "prefix: /a", "prefix: /a//b", 1), ErrInvalid, "prefix"},
-		{"dot segment", strings.Replace(minimal, "prefix: /a", "prefix: /a/../b", 1), ErrInvalid, "prefix"},
-		{"relative prefix", strings.Replace(minimal, "prefix: /a", "prefix: a", 1), ErrInvalid, "prefix"},
-		{"query in prefix", strings.Replace(minimal, "prefix: /a", "prefix: /a?x", 1), ErrInvalid, "prefix"},
+		{"root prefix", strings.Replace(minimal, "prefix: /a", "prefix: /", 1), ErrInvalid, "prefix must be an absolute, clean path"},
+		{"trailing slash", strings.Replace(minimal, "prefix: /a", "prefix: /a/", 1), ErrInvalid, "prefix must be an absolute, clean path"},
+		{"double slash", strings.Replace(minimal, "prefix: /a", "prefix: /a//b", 1), ErrInvalid, "prefix must be an absolute, clean path"},
+		{"dot segment", strings.Replace(minimal, "prefix: /a", "prefix: /a/../b", 1), ErrInvalid, "prefix must be an absolute, clean path"},
+		{"relative prefix", strings.Replace(minimal, "prefix: /a", "prefix: a", 1), ErrInvalid, "prefix must be an absolute, clean path"},
+		{"query in prefix", strings.Replace(minimal, "prefix: /a", "prefix: /a?x", 1), ErrInvalid, "prefix must be an absolute, clean path"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -383,6 +405,47 @@ func TestParseRejectsInlineSecretsAtAnyDepth(t *testing.T) {
 			h.Capture(err.Error())
 			if !strings.Contains(err.Error(), tc.path) || !strings.Contains(err.Error(), tc.hint) {
 				t.Fatalf("error %q should name %s and point to %s", err, tc.path, tc.hint)
+			}
+		})
+	}
+}
+
+// TestParseErrorsDoNotEchoValues covers the errors a value placed under the
+// wrong key produces: yaml type errors, a pasted secret instead of a *_file
+// path, and a bad listen value. None may quote the value.
+func TestParseErrorsDoNotEchoValues(t *testing.T) {
+	const short = "sk-ab12cd9" // 10 bytes: yaml.v3 quotes values this short in full
+	const long = "ghp_LONGSECRETVALUE123"
+	cases := []struct {
+		name, yml string
+		want      error
+		mention   string
+	}{
+		{"credential is a scalar", strings.Replace(minimal, "    credential:\n      type: oauth2_refresh\n      token_url: https://auth.example.com/token\n      client_id: cid\n",
+			"    credential: "+short+"\n", 1), ErrInvalid, "cannot unmarshal !!str value into config.rawCredential"},
+		{"long scalar into bool", minimal + "allow_insecure_loopback: " + long + "\n", ErrInvalid, "line 13: cannot unmarshal !!str value into bool"},
+		{"short scalar into bool", minimal + "allow_insecure_loopback: " + short + "\n", ErrInvalid, "into bool"},
+		{"scalar into list", strings.Replace(minimal, "      client_id: cid", "      client_id: cid\n      scopes: "+short, 1), ErrInvalid, "into []string"},
+		{"scalar into port next to an unknown key", strings.Replace(minimal, "      client_id: cid", "      client_id: cid\n      callback_port: "+short+"\n      audience: x", 1), ErrUnknownKey, "into int"},
+		{"pasted inbound token as path", strings.Replace(minimal, "inbound_token_file: /run/secrets/in", "inbound_token_file: "+long, 1), ErrInvalid, "must be an absolute path"},
+		{"pasted client secret as path", strings.Replace(minimal, "      client_id: cid", "      client_id: cid\n      client_secret_file: "+long, 1), ErrInvalid, "must be an absolute path"},
+		{"secret as listen", minimal + "listen: " + long + "\n", ErrInvalid, "listen must be host:port"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testutil.NewHygiene(t)
+			h.Register(long)
+			_, err := Parse([]byte(tc.yml))
+			h.Capture(err.Error())
+			// Below the harness's minimum length: the short value, and the
+			// 7-byte prefix yaml.v3 quotes for longer ones.
+			for i, v := range []string{short, long[:7]} {
+				if strings.Contains(err.Error(), v) {
+					t.Fatalf("Parse error quotes value #%d", i)
+				}
+			}
+			if !errors.Is(err, tc.want) || !strings.Contains(err.Error(), tc.mention) {
+				t.Fatalf("Parse error = %v, want %v mentioning %q", err, tc.want, tc.mention)
 			}
 		})
 	}

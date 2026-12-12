@@ -6,8 +6,8 @@
 coverage.*
 
 # Local secrets and rotation state must never be committed
-*.age
-secrets/
+/*.age
+/secrets/
 
 # Editors and OS
 .idea/

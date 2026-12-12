@@ -6,6 +6,7 @@ package rotation
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -103,9 +105,13 @@ func TestOnRotateWritesSealedEnvelope(t *testing.T) {
 	id := newIdentity(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "readwise.refresh.age")
-	h := New(testProvider(), id.Recipient(), path, Deps{Now: func() time.Time { return fixedNow }, Logger: hy.Logger()})
+	// Each rotation is stamped with the clock at that moment.
+	var ticks atomic.Int64
+	now := func() time.Time { return fixedNow.Add(time.Duration(ticks.Load()) * time.Hour) }
+	h := New(testProvider(), id.Recipient(), path, Deps{Now: now, Logger: hy.Logger()})
 
 	for i, tok := range []string{fakeRotated1, fakeRotated2} {
+		ticks.Store(int64(i))
 		wantSeq := uint64(i + 1)
 		if err := h.OnRotate(tok); err != nil {
 			hy.Capture(err.Error())
@@ -123,8 +129,8 @@ func TestOnRotateWritesSealedEnvelope(t *testing.T) {
 			e.Issuer != "https://readwise.io/o/" || strings.Join(e.Scopes, " ") != "read write" {
 			t.Errorf("binding fields wrong: %v", e)
 		}
-		if !e.RotatedAt.Equal(fixedNow) {
-			t.Errorf("rotated_at = %v, want %v", e.RotatedAt, fixedNow)
+		if want := fixedNow.Add(time.Duration(i) * time.Hour); !e.RotatedAt.Equal(want) {
+			t.Errorf("rotated_at = %v, want %v", e.RotatedAt, want)
 		}
 		// The written envelope binds to the provider it came from.
 		if err := envelope.CheckBinding(e, testProvider()); err != nil {
@@ -194,8 +200,8 @@ func TestSymlinkAtStateFileIsReplaced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !fi.Mode().IsRegular() {
-		t.Errorf("state_file mode = %v, want a regular file", fi.Mode())
+	if !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
+		t.Errorf("state_file mode = %v, want a regular -rw------- file", fi.Mode())
 	}
 	if got, _ := os.ReadFile(target); string(got) != targetContent { //nolint:gosec // G304: test path.
 		t.Errorf("symlink target changed: %q", got)
@@ -313,8 +319,9 @@ func TestCredentialRotationPersists(t *testing.T) {
 	if s := h.State(); !s.Rotated || !s.Persisted {
 		t.Errorf("State = %+v", s)
 	}
-	if !strings.Contains(hy.Output(), `"persisted":true`) {
-		t.Errorf("credential did not log persisted=true:\n%s", hy.Output())
+	// One log line per rotation, from the handler, with its seq.
+	if out := hy.Output(); strings.Count(out, "rotated") != 1 || !strings.Contains(out, `"msg":"refresh token rotated","seq":1,"persisted":true`) {
+		t.Errorf("want exactly one rotation line with seq 1 and persisted=true, got:\n%s", out)
 	}
 	// The next startup loads the rotated token from the state file.
 	rt, err := Load(p, id, path, os.ReadFile)
@@ -457,5 +464,124 @@ func TestLoadPrecedence(t *testing.T) {
 				t.Fatalf("Load returned the wrong token or envelope (has envelope %v)", rt.Envelope != nil)
 			}
 		})
+	}
+}
+
+// failingRecipient makes age.Encrypt fail, so Seal fails inside OnRotate.
+type failingRecipient struct{}
+
+func (failingRecipient) Wrap([]byte) ([]*age.Stanza, error) {
+	return nil, errors.New("recipient unavailable")
+}
+
+// TestSealFailureNotPersisted drives the seal branch through OnRotate: ErrSeal,
+// persisted=false, nothing written, and one ERROR line with class seal.
+func TestSealFailureNotPersisted(t *testing.T) {
+	hy := testutil.NewHygiene(t)
+	hy.Register(fakeRotated1)
+	var writes atomic.Int32
+	h := New(testProvider(), failingRecipient{}, "/state/readwise.age", Deps{
+		Logger: hy.Logger(),
+		Write:  func(string, []byte) error { writes.Add(1); return nil },
+	})
+	err := h.OnRotate(fakeRotated1)
+	hy.Capture(fmt.Sprint(err))
+	if !errors.Is(err, ErrSeal) || writes.Load() != 0 {
+		t.Fatalf("OnRotate = %v with %d writes, want ErrSeal and none", err, writes.Load())
+	}
+	if s := h.State(); s != (State{Rotated: true, Persisted: false, Seq: 1}) {
+		t.Errorf("State = %+v", s)
+	}
+	if out := hy.Output(); strings.Count(out, "\n") != 2 || !strings.Contains(out, `"level":"ERROR"`) || !strings.Contains(out, `"class":"seal"`) {
+		t.Errorf("want one ERROR line with class seal (plus the captured error), got:\n%s", out)
+	}
+}
+
+// TestPersistedRecoversAfterWriteFailure: a failed write reports
+// persisted=false, and the next successful one flips it back with the next seq.
+func TestPersistedRecoversAfterWriteFailure(t *testing.T) {
+	hy := testutil.NewHygiene(t)
+	hy.Register(fakeRotated1, fakeRotated2)
+	id := newIdentity(t)
+	path := filepath.Join(t.TempDir(), "state.age")
+	var fail atomic.Bool
+	h := New(testProvider(), id.Recipient(), path, Deps{Logger: hy.Logger(), Write: func(p string, b []byte) error {
+		if fail.Load() {
+			return errors.New("disk full")
+		}
+		return WriteAtomic(p, b)
+	}})
+	fail.Store(true)
+	if err := h.OnRotate(fakeRotated1); !errors.Is(err, ErrWrite) {
+		t.Fatalf("OnRotate = %v, want ErrWrite", err)
+	}
+	if s := h.State(); s != (State{Rotated: true, Persisted: false, Seq: 1}) {
+		t.Fatalf("State after failure = %+v", s)
+	}
+	fail.Store(false)
+	if err := h.OnRotate(fakeRotated2); err != nil {
+		t.Fatalf("OnRotate after recovery: %v", err)
+	}
+	if s := h.State(); s != (State{Rotated: true, Persisted: true, Seq: 2}) {
+		t.Fatalf("State after recovery = %+v", s)
+	}
+	if e, _ := decryptEnvelope(t, path, id); e.Seq != 2 || e.RefreshToken != fakeRotated2 {
+		t.Errorf("recovered state: seq %d", e.Seq)
+	}
+}
+
+// TestDirSyncFailureStillPersisted: when only the directory fsync fails the
+// file is in place, so OnRotate succeeds, persisted stays true, and the one
+// rotation line is a WARN with class dir_sync.
+func TestDirSyncFailureStillPersisted(t *testing.T) {
+	hy := testutil.NewHygiene(t)
+	hy.Register(fakeRotated1)
+	h := New(testProvider(), newIdentity(t).Recipient(), "/state/readwise.age", Deps{
+		Logger: hy.Logger(),
+		Write:  func(string, []byte) error { return errors.Join(ErrDirSync, errors.New("invalid argument")) },
+	})
+	if err := h.OnRotate(fakeRotated1); err != nil {
+		t.Fatalf("OnRotate = %v, want nil", err)
+	}
+	if s := h.State(); !s.Persisted {
+		t.Errorf("State = %+v, want persisted", s)
+	}
+	out := hy.Output()
+	if strings.Count(out, "\n") != 1 || !strings.Contains(out, `"level":"WARN"`) || !strings.Contains(out, `"class":"dir_sync"`) {
+		t.Errorf("want one WARN line with class dir_sync, got:\n%s", out)
+	}
+}
+
+// TestOnRotateConcurrent pins "safe for concurrent use": every rotation gets
+// a unique seq and the last State reports all of them.
+func TestOnRotateConcurrent(t *testing.T) {
+	const n = 20
+	hy := testutil.NewHygiene(t)
+	hy.Register(fakeRotated1)
+	h := New(testProvider(), newIdentity(t).Recipient(), "/state/readwise.age", Deps{
+		Logger: hy.Logger(),
+		Write:  func(string, []byte) error { return nil },
+	})
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() {
+			_ = h.OnRotate(fakeRotated1)
+			_ = h.State()
+		})
+	}
+	wg.Wait()
+	if s := h.State(); s.Seq != n || !s.Persisted {
+		t.Fatalf("State = %+v, want seq %d persisted", s, n)
+	}
+	seen := map[uint64]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(hy.Output()), "\n") {
+		var rec struct{ Seq uint64 }
+		if err := json.Unmarshal([]byte(line), &rec); err != nil || seen[rec.Seq] || rec.Seq < 1 || rec.Seq > n {
+			t.Fatalf("bad or repeated seq in log line %q", line)
+		}
+		seen[rec.Seq] = true
+	}
+	if len(seen) != n {
+		t.Fatalf("logged %d distinct seqs, want %d", len(seen), n)
 	}
 }

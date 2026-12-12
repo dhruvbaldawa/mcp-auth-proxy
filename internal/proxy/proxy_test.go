@@ -6,8 +6,10 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -15,10 +17,13 @@ import (
 	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -180,6 +185,7 @@ func TestOutboundRequestIsBuiltFromAllowlist(t *testing.T) {
 		"Last-Event-Id":        {"41"},
 		"X-Api-Key":            {fakeStatic},
 		"Content-Length":       {strconv.Itoa(len(body))},
+		"User-Agent":           {DefaultUserAgent},
 	}
 	if !headersEqual(got.header, want) {
 		t.Fatalf("upstream headers = %v, want exactly %v", keys(got.header), keys(want))
@@ -533,6 +539,10 @@ func TestInvalidGrantAtStartup(t *testing.T) {
 	if ep.count() != 1 {
 		t.Fatalf("token requests = %d, want 1 (invalid_grant is terminal)", ep.count())
 	}
+	// Liveness does not depend on the credential.
+	if res, body := hn.do(http.MethodGet, "/healthz", "", func(r *http.Request) { r.Header.Del("Authorization") }); res.StatusCode != http.StatusOK || body != "ok\n" {
+		t.Fatalf("/healthz with a dead credential = %d %q", res.StatusCode, body)
+	}
 }
 
 func TestHealthAndReadiness(t *testing.T) {
@@ -840,7 +850,7 @@ func TestRequestLogAndObserver(t *testing.T) {
 		t.Fatal("no request log line")
 	}
 	wantRoute := long[:MaxLoggedName]
-	if line["route"] != wantRoute || line["method"] != "" || line["tool"] != "" || line["decision"] != "forwarded" ||
+	if line["provider"] != "test" || line["route"] != wantRoute || line["method"] != "" || line["tool"] != "" || line["decision"] != "forwarded" ||
 		line["status"] != float64(200) || line["upstream_status"] != float64(200) {
 		t.Fatalf("request line = %v", line)
 	}
@@ -849,7 +859,7 @@ func TestRequestLogAndObserver(t *testing.T) {
 	}
 	for k := range line {
 		switch k {
-		case "time", "level", "msg", "route", "method", "tool", "decision", "status", "upstream_status", "latency_ms":
+		case "time", "level", "msg", "provider", "route", "method", "tool", "decision", "status", "upstream_status", "latency_ms":
 		default:
 			t.Errorf("request line has unexpected field %q", k)
 		}
@@ -905,7 +915,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestStaticCredentialHeaderMustNotBeReserved(t *testing.T) {
-	for _, h := range []string{"Mcp-Session-Id", "mcp-protocol-version", "Host", "Content-Length", "Transfer-Encoding", "Content-Type", "Accept", "Connection"} {
+	for _, h := range []string{"Mcp-Session-Id", "mcp-protocol-version", "Host", "Content-Length", "Transfer-Encoding", "Content-Type", "Accept", "Connection", "User-Agent"} {
 		cfg := staticConfig("https://mcp.example/mcp", h)
 		if _, err := New([]Provider{{Config: cfg, InboundToken: fakeInbound, Credential: credential.NewStatic(*cfg.Credential.Static, fakeStatic)}}, Deps{}); err == nil {
 			t.Errorf("credential.header %s accepted", h)
@@ -953,8 +963,18 @@ func TestInboundTokenAuthorizesOnlyItsProvider(t *testing.T) {
 	if len(upA.requests()) != 0 || len(upB.requests()) != 0 {
 		t.Fatal("a request with another provider's token reached an upstream")
 	}
-	if !strings.Contains(hn.h.Output(), `"decision":"unauthorized"`) {
-		t.Fatal("cross-provider rejection not logged as unauthorized")
+	// The rejection names the presenting provider and the route it targeted,
+	// unlike a bad token, and reaches the Observer.
+	for _, want := range []string{
+		`"provider":"alpha","route":"/beta","method":"","tool":"","decision":"unauthorized"`,
+		`"provider":"beta","route":"/alpha","method":"","tool":"","decision":"unauthorized"`,
+	} {
+		if !strings.Contains(hn.h.Output(), want) {
+			t.Fatalf("cross-provider rejection not logged as %s", want)
+		}
+	}
+	if got := hn.obs.snapshot(); !slices.Contains(got, obsEvent{kind: "request_end", route: "/beta", decision: "unauthorized", status: http.StatusUnauthorized}) {
+		t.Fatalf("observer events = %v, want the /beta rejection", got)
 	}
 
 	if res, _ := hn.do(http.MethodPost, "/alpha", call, bearer(fakeInbound)); res.StatusCode != http.StatusOK {
@@ -1023,5 +1043,289 @@ func TestNewRejectsBadProviders(t *testing.T) {
 			}
 			h.Capture(err.Error())
 		})
+	}
+}
+
+func TestUserAgentFromDeps(t *testing.T) {
+	up := newUpstream(t, ok)
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), func(d *Deps) { d.UserAgent = "mcp-auth-proxy/v1.2.3" })
+	hn.post(func(r *http.Request) { r.Header.Set("User-Agent", "caller-agent/9") })
+	if got := up.requests()[0].header.Values("User-Agent"); !slices.Equal(got, []string{"mcp-auth-proxy/v1.2.3"}) {
+		t.Fatalf("upstream User-Agent = %q", got)
+	}
+}
+
+// blockingUpstream holds every request until release is closed and counts
+// the requests that have arrived.
+func blockingUpstream(t *testing.T) (*upstream, *atomic.Int32, func()) {
+	t.Helper()
+	var arrived atomic.Int32
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	up := newUpstream(t, func(n int, w http.ResponseWriter, r *http.Request) {
+		arrived.Add(1)
+		<-release
+		ok(n, w, r)
+	})
+	t.Cleanup(unblock) // registered after the upstream's Close, so it runs first
+	return up, &arrived, unblock
+}
+
+// send sends method to path in the background and reports its status (0 on a transport error).
+func (hn *harness) send(method, path string) <-chan int {
+	done := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(context.Background(), method, hn.srv.URL+path, strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+fakeInbound)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := hn.srv.Client().Do(req)
+		if err != nil {
+			done <- 0
+			return
+		}
+		_, _ = io.Copy(io.Discard, res.Body)
+		_ = res.Body.Close()
+		done <- res.StatusCode
+	}()
+	return done
+}
+
+// waitFor polls cond for up to 5s.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestDefaultConcurrencyCap pins DefaultMaxConcurrent through behaviour: 64
+// requests in flight, the 65th gets 503.
+func TestDefaultConcurrencyCap(t *testing.T) {
+	up, arrived, unblock := blockingUpstream(t)
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	var done []<-chan int
+	for range DefaultMaxConcurrent {
+		done = append(done, hn.send(http.MethodPost, "/mcp"))
+	}
+	waitFor(t, "64 requests at the upstream", func() bool { return arrived.Load() == DefaultMaxConcurrent })
+	res, body := hn.post(nil)
+	wantFailure(t, res, body, http.StatusServiceUnavailable, failOverloaded)
+	unblock()
+	for _, d := range done {
+		if code := <-d; code != http.StatusOK {
+			t.Fatalf("in-flight request = %d", code)
+		}
+	}
+}
+
+// TestGetStreamsHaveTheirOwnBudget: open GET streams do not use POST slots,
+// and POSTs do not use stream slots; each budget still caps its own kind.
+func TestGetStreamsHaveTheirOwnBudget(t *testing.T) {
+	up, arrived, unblock := blockingUpstream(t)
+	cfg := staticConfig(up.url(), "")
+	cfg.Routes[0].AllowGetStream = true
+	hn := newHarness(t, cfg, static(cfg), func(d *Deps) { d.MaxConcurrent = 1 })
+	stream := hn.send(http.MethodGet, "/mcp")
+	waitFor(t, "the stream at the upstream", func() bool { return arrived.Load() == 1 })
+	call := hn.send(http.MethodPost, "/mcp")
+	waitFor(t, "the POST at the upstream", func() bool { return arrived.Load() == 2 })
+
+	res, body := hn.do(http.MethodGet, "/mcp", "", nil)
+	wantFailure(t, res, body, http.StatusServiceUnavailable, failOverloaded)
+	res, body = hn.post(nil)
+	wantFailure(t, res, body, http.StatusServiceUnavailable, failOverloaded)
+	unblock()
+	if s, c := <-stream, <-call; s != http.StatusOK || c != http.StatusOK {
+		t.Fatalf("stream = %d, call = %d, want 200 both", s, c)
+	}
+}
+
+func TestUpstreamErrorClassLogged(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL + "/mcp"
+	dead.Close() // nothing listens there now
+	cfg := staticConfig(deadURL, "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	res, body := hn.post(nil)
+	wantFailure(t, res, body, http.StatusBadGateway, failUpstream)
+	if !strings.Contains(hn.h.Output(), `"msg":"upstream request failed","route":"/mcp","class":"conn_refused"`) {
+		t.Fatalf("no conn_refused class line:\n%s", hn.h.Output())
+	}
+}
+
+func TestUpstreamErrorClass(t *testing.T) {
+	cases := map[string]error{
+		"client_canceled": fmt.Errorf("wrapped: %w", context.Canceled),
+		"timeout":         &net.OpError{Op: "dial", Err: os.ErrDeadlineExceeded},
+		"dns":             &net.OpError{Op: "dial", Err: &net.DNSError{Err: "no such host", Name: "mcp.example"}},
+		"tls":             &tls.CertificateVerificationError{Err: errors.New("x509: unknown authority")},
+		"conn_refused":    &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)},
+		"other":           io.ErrUnexpectedEOF,
+	}
+	for want, err := range cases {
+		if got := upstreamErrorClass(err); got != want {
+			t.Errorf("upstreamErrorClass(%v) = %q, want %q", err, got, want)
+		}
+	}
+}
+
+// TestUpstreamBodyBreaksMidStream: once headers are out, a broken upstream
+// body aborts the caller's connection. The caller gets the bytes sent so far
+// and no fixed error appended; ReverseProxy's ErrorLog line goes through the
+// logger; the request is logged as aborted.
+func TestUpstreamBodyBreaksMidStream(t *testing.T) {
+	up := newUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "100")
+		_, _ = io.WriteString(w, `{"jsonrpc":`)
+		http.NewResponseController(w).Flush()
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	})
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	got, err := hn.rawPost()
+	if err == nil || got != `{"jsonrpc":` {
+		t.Fatalf("caller read %q, err %v; want the partial body and an error", got, err)
+	}
+	out := hn.h.Output()
+	if !strings.Contains(out, `"level":"ERROR","msg":"httputil: ReverseProxy read error during body copy`) {
+		t.Fatalf("ReverseProxy's error log did not reach the logger:\n%s", out)
+	}
+	if !strings.Contains(out, `"decision":"aborted"`) {
+		t.Fatalf("request not logged as aborted:\n%s", out)
+	}
+}
+
+// panicBody returns data once, then panics on the next Read.
+type panicBody struct{ done bool }
+
+func (b *panicBody) Read(p []byte) (int, error) {
+	if b.done {
+		panic("boom: " + fakePanicValue)
+	}
+	b.done = true
+	return copy(p, `{"jsonrpc":`), nil
+}
+
+func (*panicBody) Close() error { return nil }
+
+// TestPanicAfterHeadersDropsConnection: a panic once the status is out can't
+// become the fixed 500, so the connection is dropped and the line says panic.
+func TestPanicAfterHeadersDropsConnection(t *testing.T) {
+	cfg := staticConfig("https://mcp.example/mcp", "")
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: &panicBody{}, ContentLength: -1, Request: r}, nil
+	})
+	hn := newHarness(t, cfg, static(cfg), func(d *Deps) { d.Transport = tr })
+	got, err := hn.rawPost()
+	if err == nil || strings.Contains(got, "internal error") {
+		t.Fatalf("caller read %q, err %v; want a dropped stream without the fixed 500", got, err)
+	}
+	if out := hn.h.Output(); !strings.Contains(out, `"decision":"panic","status":200`) || strings.Contains(out, "goroutine") {
+		t.Fatalf("request line does not record the panic after headers, or a stack leaked:\n%s", out)
+	}
+}
+
+// rawPost POSTs a JSON-RPC call and returns whatever body arrived and the read error.
+func (hn *harness) rawPost() (string, error) {
+	hn.t.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, hn.srv.URL+"/mcp", strings.NewReader("{}"))
+	if err != nil {
+		hn.t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+fakeInbound)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := hn.srv.Client().Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = res.Body.Close() }()
+	b, err := io.ReadAll(res.Body)
+	hn.h.Capture(string(b))
+	return string(b), err
+}
+
+// TestKnownLengthBodyStreams pins FlushInterval -1: a non-SSE body with a
+// Content-Length reaches the caller as it is written, not when it completes.
+func TestKnownLengthBodyStreams(t *testing.T) {
+	release := make(chan struct{})
+	up := newUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "10")
+		_, _ = io.WriteString(w, "first")
+		http.NewResponseController(w).Flush()
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+		}
+		_, _ = io.WriteString(w, "secnd")
+	})
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, hn.srv.URL+"/mcp", strings.NewReader("{}"))
+	req.Header.Set("Authorization", "Bearer "+fakeInbound)
+	req.Header.Set("Content-Type", "application/json")
+	// Buffering would hold back the headers too, so time from the request.
+	start := time.Now()
+	res, err := hn.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(res.Body, buf); err != nil || string(buf) != "first" {
+		t.Fatalf("first chunk = %q, %v", buf, err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatal("the first chunk arrived only after the upstream finished: the body was buffered")
+	}
+	close(release)
+	if rest, _ := io.ReadAll(res.Body); string(rest) != "secnd" {
+		t.Fatalf("rest = %q", rest)
+	}
+}
+
+// TestChunkedBodyCapAndReadFailure: a chunked body over MaxBody (no
+// Content-Length) gets 413, and a malformed chunked body gets 400; neither
+// reaches the upstream.
+func TestChunkedBodyCapAndReadFailure(t *testing.T) {
+	up := newUpstream(t, ok)
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	res, body := hn.do(http.MethodPost, "/mcp", "", func(r *http.Request) {
+		r.Body = io.NopCloser(io.MultiReader(strings.NewReader(strings.Repeat("a", MaxBody)), strings.NewReader("b")))
+		r.ContentLength = -1 // unknown, so the client sends it chunked
+	})
+	wantFailure(t, res, body, http.StatusRequestEntityTooLarge, failTooLarge)
+
+	var d net.Dialer
+	conn, err := d.DialContext(context.Background(), "tcp", strings.TrimPrefix(hn.srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_, _ = io.WriteString(conn, "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "+fakeInbound+
+		"\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	raw, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(raw.Body)
+	_ = raw.Body.Close()
+	hn.h.Capture(string(b))
+	wantFailure(t, &reply{raw.StatusCode, raw.Header, nil}, string(b), http.StatusBadRequest, failBody)
+	if n := len(up.requests()); n != 0 {
+		t.Fatalf("upstream saw %d requests", n)
 	}
 }

@@ -112,18 +112,18 @@ func LoadProviderSecrets(p Provider, readFile func(string) ([]byte, error)) (Pro
 	var s ProviderSecrets
 	var err error
 	key := func(k string) string { return "providers." + p.Name + "." + k }
-	if s.InboundToken, err = loadSecret(readFile, key("inbound_token_file"), p.InboundTokenFile); err != nil {
+	if s.InboundToken, err = LoadSecretFile(readFile, key("inbound_token_file"), p.InboundTokenFile); err != nil {
 		return ProviderSecrets{}, err
 	}
 	switch p.Credential.Type {
 	case CredentialOAuth2Refresh:
 		if f := p.Credential.OAuth2.ClientSecretFile; f != "" {
-			if s.ClientSecret, err = loadSecret(readFile, key("credential.client_secret_file"), f); err != nil {
+			if s.ClientSecret, err = LoadSecretFile(readFile, key("credential.client_secret_file"), f); err != nil {
 				return ProviderSecrets{}, err
 			}
 		}
 	case CredentialStatic:
-		if s.StaticValue, err = loadSecret(readFile, key("credential.value_file"), p.Credential.Static.ValueFile); err != nil {
+		if s.StaticValue, err = LoadSecretFile(readFile, key("credential.value_file"), p.Credential.Static.ValueFile); err != nil {
 			return ProviderSecrets{}, err
 		}
 	default:
@@ -132,10 +132,10 @@ func LoadProviderSecrets(p Provider, readFile func(string) ([]byte, error)) (Pro
 	return s, nil
 }
 
-// loadSecret reads, trims and checks one single-line secret file. The
-// underlying read error is wrapped as-is: os.ReadFile errors carry the path,
-// not the contents.
-func loadSecret(readFile func(string) ([]byte, error), key, path string) (string, error) {
+// LoadSecretFile reads, trims and checks one single-line secret file; key
+// names it in errors. The underlying read error is wrapped as-is: os.ReadFile
+// errors carry the path (absolute, see Parse), not the contents.
+func LoadSecretFile(readFile func(string) ([]byte, error), key, path string) (string, error) {
 	b, err := readFile(path)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", key, err)

@@ -16,17 +16,21 @@ import (
 const fakeStatic = "fake-static-api-key-0001"
 
 func TestStatic(t *testing.T) {
-	newHarness(t, fakeStatic)
+	hn := newHarness(t, fakeStatic)
 	s := NewStatic(config.Static{Header: "X-Api-Key", Format: "Token {{value}}"}, fakeStatic)
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://upstream.example/mcp", nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://upstream.example/mcp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	gen, err := s.Apply(context.Background(), req)
-	if err != nil || gen != 1 || req.Header.Get("X-Api-Key") != "Token "+fakeStatic {
+	if hn.capture(err) != nil || gen != 1 || req.Header.Get("X-Api-Key") != "Token "+fakeStatic {
 		t.Fatalf("Apply: gen=%d err=%v header ok=%v", gen, err, req.Header.Get("X-Api-Key") == "Token "+fakeStatic)
 	}
-	if err := s.Mint(context.Background()); err != nil || !s.Ready() {
+	if err := hn.capture(s.Mint(context.Background())); err != nil || !s.Ready() {
 		t.Fatalf("Mint=%v Ready=%v", err, s.Ready())
 	}
-	if err := s.ForceRefresh(context.Background(), gen); !errors.Is(err, ErrNotRefreshable) {
+	// The refusal is the only error text a static source produces; it must not carry the value.
+	if err := hn.capture(s.ForceRefresh(context.Background(), gen)); !errors.Is(err, ErrNotRefreshable) {
 		t.Fatalf("ForceRefresh = %v", err)
 	}
 	if !slices.Equal(s.Needles(), []string{fakeStatic}) {
@@ -43,7 +47,7 @@ func TestNew(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if hdr, _, _ := applyHeader(t, s); hdr != "Bearer "+fakeStatic {
+		if hdr, _, _ := applyHeader(s); hdr != "Bearer "+fakeStatic {
 			t.Fatal("static source from config injected the wrong header")
 		}
 	})

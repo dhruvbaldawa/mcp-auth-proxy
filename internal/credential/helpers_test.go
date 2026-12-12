@@ -169,12 +169,12 @@ func oauthConfig(tokenURL string, style config.AuthStyle) config.OAuth2 {
 	return config.OAuth2{TokenURL: tokenURL, ClientID: fakeClientID, AuthStyle: style, Scopes: []string{"read"}}
 }
 
-// applyHeader runs Apply on a fresh request and returns its Authorization header.
-func applyHeader(t *testing.T, s Source) (string, Generation, error) {
-	t.Helper()
+// applyHeader runs Apply on a fresh request and returns its Authorization
+// header. It is safe to call from any goroutine: it reports failures as errors.
+func applyHeader(s Source) (string, Generation, error) {
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://upstream.example/mcp", nil)
 	if err != nil {
-		t.Fatal(err)
+		return "", 0, err
 	}
 	gen, err := s.Apply(context.Background(), req)
 	return req.Header.Get("Authorization"), gen, err

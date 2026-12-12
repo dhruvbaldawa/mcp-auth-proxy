@@ -501,7 +501,9 @@ func TestServeBinary(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var userAgent atomic.Value
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		userAgent.Store(r.UserAgent())
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
 	}))
@@ -526,54 +528,145 @@ func TestServeBinary(t *testing.T) {
 		}
 	})
 
-	t.Run("exits 0 on SIGTERM", func(t *testing.T) {
-		cmd := exec.CommandContext(t.Context(), bin, "serve", "--config", cfg, "--skeleton-no-policy") //nolint:gosec // G204: the test's own binary.
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		cmd.Stderr = h
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		lines := bufio.NewScanner(stdout)
-		var addr string
-		for addr == "" && lines.Scan() {
-			h.Capture(lines.Text())
-			var line struct{ Listen string }
-			if json.Unmarshal(lines.Bytes(), &line) == nil {
-				addr = line.Listen
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		t.Run("exits 0 on "+sig.String(), func(t *testing.T) {
+			b := startBinary(t, bin, cfg, h)
+			if status, _ := call(t, http.MethodPost, "http://"+b.addr+"/mcp"); status != http.StatusOK {
+				t.Fatalf("proxied call = %d", status)
 			}
+			if ua := userAgent.Load(); ua != "mcp-auth-proxy/dev" {
+				t.Errorf("upstream User-Agent = %v, want mcp-auth-proxy/dev", ua)
+			}
+			if err := b.cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.wait(t, 15*time.Second); err != nil {
+				t.Fatalf("exit after %v: %v", sig, err)
+			}
+		})
+	}
+
+	t.Run("a second signal kills a hung drain", func(t *testing.T) {
+		arrived, release := make(chan struct{}), make(chan struct{})
+		slow := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			close(arrived)
+			<-release
+		}))
+		t.Cleanup(slow.Close)
+		t.Cleanup(func() { close(release) })
+		b := startBinary(t, bin, staticServeConfig(t, slow.URL+"/mcp"), h)
+		go callWith(serveInbound, http.MethodPost, "http://"+b.addr+"/mcp")
+		<-arrived
+		if err := b.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
 		}
-		if addr == "" {
-			t.Fatal("no listen line on stdout")
-		}
-		drained := make(chan struct{})
+		b.waitFor(t, `"msg":"shutting down"`)
+		// Default handling is restored asynchronously after the first signal,
+		// so keep signalling, as an operator pressing Ctrl-C again would.
+		stopSignals := make(chan struct{})
+		defer close(stopSignals)
 		go func() {
-			defer close(drained)
-			for lines.Scan() {
-				h.Capture(lines.Text())
+			tick := time.NewTicker(50 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				_ = b.cmd.Process.Signal(syscall.SIGTERM)
+				select {
+				case <-stopSignals:
+					return
+				case <-tick.C:
+				}
 			}
 		}()
-		if status, _ := call(t, http.MethodPost, "http://"+addr+"/mcp"); status != http.StatusOK {
-			t.Fatalf("proxied call = %d", status)
+		// Well under shutdownTimeout: the drain is not waited out.
+		err := b.wait(t, shutdownTimeout/2)
+		ee, ok := errors.AsType[*exec.ExitError](err)
+		if !ok {
+			t.Fatalf("exit = %v, want death by signal", err)
 		}
-		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-			t.Fatal(err)
-		}
-		done := make(chan error, 1)
-		go func() {
-			<-drained // stdout reaches EOF when the process exits
-			done <- cmd.Wait()
-		}()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("exit after SIGTERM: %v", err)
-			}
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			t.Fatal("serve did not exit after SIGTERM")
+		if ws, ok := ee.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
+			t.Fatalf("exit status = %v, want killed by SIGTERM", ee)
 		}
 	})
+}
+
+// runningBinary is a started serve process whose stdout lines are captured
+// by the hygiene harness and forwarded on lines.
+type runningBinary struct {
+	cmd   *exec.Cmd
+	addr  string
+	lines chan string
+}
+
+// startBinary starts bin serve --config cfg --skeleton-no-policy and waits
+// for its listen line.
+func startBinary(t *testing.T, bin, cfg string, h *testutil.Hygiene) *runningBinary {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), bin, "serve", "--config", cfg, "--skeleton-no-policy") //nolint:gosec // G204: the test's own binary.
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = h
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	b := &runningBinary{cmd: cmd, lines: make(chan string, 100)}
+	go func() {
+		defer close(b.lines)
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			h.Capture(sc.Text())
+			b.lines <- sc.Text()
+		}
+	}()
+	for l := range b.lines {
+		var line struct{ Listen string }
+		if json.Unmarshal([]byte(l), &line) == nil && line.Listen != "" {
+			b.addr = line.Listen
+			break
+		}
+	}
+	if b.addr == "" {
+		t.Fatal("no listen line on stdout")
+	}
+	return b
+}
+
+// waitFor reads stdout lines until one contains want.
+func (b *runningBinary) waitFor(t *testing.T, want string) {
+	t.Helper()
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case l, ok := <-b.lines:
+			if !ok {
+				t.Fatalf("stdout closed before a line containing %s", want)
+			}
+			if strings.Contains(l, want) {
+				return
+			}
+		case <-timeout:
+			t.Fatalf("no line containing %s", want)
+		}
+	}
+}
+
+// wait drains stdout to EOF and returns the process's exit error, killing it
+// and failing the test if it outlives timeout.
+func (b *runningBinary) wait(t *testing.T, timeout time.Duration) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		for range b.lines { // stdout reaches EOF when the process exits
+		}
+		done <- b.cmd.Wait()
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(timeout):
+		_ = b.cmd.Process.Kill()
+		t.Fatalf("serve did not exit within %v", timeout)
+		return nil
+	}
 }

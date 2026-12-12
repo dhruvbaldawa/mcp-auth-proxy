@@ -32,6 +32,10 @@ import (
 const (
 	ClassSeal  = "seal"
 	ClassWrite = "write"
+	// ClassDirSync means the new state file is in place but the directory
+	// fsync failed (some FUSE and network volumes reject it), so the rename
+	// may not survive a crash. The token still counts as persisted.
+	ClassDirSync = "dir_sync"
 )
 
 // Errors, matched with errors.Is. None carries a token or ciphertext.
@@ -42,6 +46,9 @@ var (
 	ErrDecrypt = errors.New("rotation: the age identity cannot decrypt the state file")
 	// ErrNoState means a provider has neither a state file nor a seed.
 	ErrNoState = errors.New("rotation: no state file and no refresh_token_file seed")
+	// ErrDirSync is returned by WriteAtomic when the file was renamed into
+	// place but the directory fsync failed.
+	ErrDirSync = errors.New("rotation: the state file was replaced but its directory fsync failed")
 )
 
 // maxStateSize caps the decrypted state; a v1 envelope is far smaller.
@@ -131,7 +138,8 @@ func Load(p config.Provider, id age.Identity, stateFile string, readFile func(st
 // WriteAtomic replaces path with data. It writes a 0600 temp file in path's
 // directory, fsyncs and closes it, renames it over path, then fsyncs the
 // directory so the rename survives a crash. A symlink at path is replaced by
-// the new file; its target is never opened. On failure the temp file is removed.
+// the new file; its target is never opened. On failure the temp file is
+// removed. A failed directory fsync, after the rename, wraps ErrDirSync.
 func WriteAtomic(path string, data []byte) (err error) {
 	dir := filepath.Dir(path)
 	// CreateTemp opens with O_EXCL and mode 0600.
@@ -158,7 +166,10 @@ func WriteAtomic(path string, data []byte) (err error) {
 	if err = os.Rename(tmp, path); err != nil {
 		return err
 	}
-	return syncDir(dir)
+	if serr := syncDir(dir); serr != nil {
+		return errors.Join(ErrDirSync, serr)
+	}
+	return nil
 }
 
 // syncDir fsyncs a directory so a rename inside it is durable.
@@ -194,6 +205,8 @@ type Deps struct {
 	// token); the first rotation writes Seq+1, so seq keeps increasing across
 	// restarts that load the previous state file.
 	Seq uint64
+	// Write replaces the state file; nil means WriteAtomic.
+	Write func(path string, data []byte) error
 }
 
 // Handler persists rotated refresh tokens for one provider. OnRotate is meant
@@ -204,6 +217,7 @@ type Handler struct {
 	stateFile string
 	now       func() time.Time
 	log       *slog.Logger
+	write     func(string, []byte) error
 
 	mu    sync.Mutex
 	state State
@@ -219,10 +233,14 @@ func New(p config.Provider, recipient age.Recipient, stateFile string, d Deps) *
 		stateFile: stateFile,
 		now:       d.Now,
 		log:       d.Logger,
+		write:     d.Write,
 		state:     State{Seq: d.Seq},
 	}
 	if h.now == nil {
 		h.now = time.Now
+	}
+	if h.write == nil {
+		h.write = WriteAtomic
 	}
 	if h.log == nil {
 		h.log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -245,36 +263,49 @@ func binding(p config.Provider) envelope.Envelope {
 
 // OnRotate records a newly issued refresh token: it seals a v1 envelope (next
 // seq, rotated_at from the clock) and writes it atomically to the state file.
-// It returns nil only when the token was persisted; otherwise ErrSeal or
-// ErrWrite, neither of which carries values.
+// It logs exactly one line per rotation: WARN when persisted (with class
+// dir_sync if only the directory fsync failed), ERROR with the failure class
+// otherwise. It returns nil only when the token was persisted; otherwise
+// ErrSeal or ErrWrite, neither of which carries values.
 func (h *Handler) OnRotate(refreshToken string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.state.Rotated = true
-	h.state.Persisted = false
 	h.state.Seq++
-	err := h.persist(refreshToken)
+	class, err := h.persist(refreshToken)
 	h.state.Persisted = err == nil
-	h.log.Warn("refresh token rotated", "seq", h.state.Seq, "persisted", h.state.Persisted)
+	attrs := []any{"seq", h.state.Seq, "persisted", h.state.Persisted}
+	if class != "" {
+		attrs = append(attrs, "class", class)
+	}
+	if err != nil {
+		h.log.Error("refresh token rotated; state not persisted", attrs...)
+	} else {
+		h.log.Warn("refresh token rotated", attrs...)
+	}
 	return err
 }
 
-// persist seals and writes the envelope for the current seq. The caller holds mu.
-func (h *Handler) persist(refreshToken string) error {
+// persist seals and writes the envelope for the current seq, returning the
+// failure class ("" for none) and ErrSeal or ErrWrite. A failed directory
+// fsync leaves the new file in place, so it is reported as ClassDirSync with
+// no error. The caller holds mu.
+func (h *Handler) persist(refreshToken string) (string, error) {
 	e := h.base
 	e.RefreshToken = refreshToken
 	e.RotatedAt = h.now().UTC()
 	e.Seq = h.state.Seq
 	data, err := Seal([]age.Recipient{h.recipient}, e)
 	if err != nil {
-		h.log.Error("rotation state not persisted", "class", ClassSeal)
-		return ErrSeal
+		return ClassSeal, ErrSeal
 	}
-	if err := WriteAtomic(h.stateFile, data); err != nil {
-		h.log.Error("rotation state not persisted", "class", ClassWrite)
-		return ErrWrite
+	switch err := h.write(h.stateFile, data); {
+	case errors.Is(err, ErrDirSync):
+		return ClassDirSync, nil
+	case err != nil:
+		return ClassWrite, ErrWrite
 	}
-	return nil
+	return "", nil
 }
 
 // State returns the current rotation state.

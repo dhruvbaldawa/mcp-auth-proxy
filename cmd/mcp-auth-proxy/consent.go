@@ -4,7 +4,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -151,12 +150,8 @@ func runConsent(args []string, stdout, stderr io.Writer, d consentDeps) int {
 		return fail(exitUsage, err)
 	}
 	if !f.register && p.Credential.OAuth2.ClientSecretFile != "" {
-		b, err := d.readFile(p.Credential.OAuth2.ClientSecretFile)
-		if err != nil {
-			return fail(exitError, fmt.Errorf("credential.client_secret_file: %w", err))
-		}
-		if o.ClientSecret = string(bytes.TrimSpace(b)); o.ClientSecret == "" {
-			return fail(exitError, errors.New("credential.client_secret_file: file is empty"))
+		if o.ClientSecret, err = config.LoadSecretFile(d.readFile, "credential.client_secret_file", p.Credential.OAuth2.ClientSecretFile); err != nil {
+			return fail(exitError, err)
 		}
 	}
 	if err := o.Validate(); err != nil {
@@ -232,14 +227,13 @@ func checkGrantBinding(e envelope.Envelope, p config.Provider, register bool) er
 }
 
 // providerOptions returns the consent options for provider p: the instance
-// is the provider name, the resource its first route's upstream, and the
-// scopes, token endpoint and (unless --register) client id come from its
-// credential. The client secret is filled in by the caller.
+// is the provider name, and the resource, scopes, token endpoint and (unless
+// --register) client id come from its credential. The client secret is filled in by the caller.
 func providerOptions(p config.Provider, f consentFlags) (consent.Options, error) {
 	o2 := p.Credential.OAuth2
 	o := consent.Options{
 		Instance:   p.Name,
-		Resource:   p.Routes[0].Upstream,
+		Resource:   o2.Resource,
 		Scopes:     o2.Scopes,
 		AuthParams: f.params,
 		Register:   f.register,

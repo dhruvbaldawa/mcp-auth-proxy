@@ -33,12 +33,12 @@ func TestValidate(t *testing.T) {
 		{"ok client id with secret and token url", func(o *Options) {
 			o.Register, o.ClientID, o.ClientSecret, o.TokenURL = false, "cid", "fake-client-secret-1", "https://t/token"
 		}, nil, ""},
-		{"bad instance", func(o *Options) { o.Instance = "-bad" }, ErrUsage, "--instance"},
-		{"no resource", func(o *Options) { o.Resource = "" }, ErrUsage, "--resource"},
-		{"register and client id", func(o *Options) { o.ClientID = "cid" }, ErrUsage, "mutually exclusive"},
-		{"neither register nor client id", func(o *Options) { o.Register = false }, ErrUsage, "--client-id"},
+		{"bad instance", func(o *Options) { o.Instance = "-bad" }, ErrUsage, "provider name"},
+		{"no resource", func(o *Options) { o.Resource = "" }, ErrUsage, "credential.resource is required"},
+		{"register and client id", func(o *Options) { o.ClientID = "cid" }, ErrUsage, "cannot also use credential.client_id"},
+		{"neither register nor client id", func(o *Options) { o.Register = false }, ErrUsage, "set credential.client_id, or pass --register"},
 		{"secret with register", func(o *Options) { o.ClientSecret, o.TokenURL = "fake-client-secret-1", "https://t" }, ErrUsage, "cannot be used with --register"},
-		{"secret without token url", func(o *Options) { o.Register, o.ClientID, o.ClientSecret = false, "cid", "fake-client-secret-1" }, ErrUsage, "requires --token-url"},
+		{"secret without token url", func(o *Options) { o.Register, o.ClientID, o.ClientSecret = false, "cid", "fake-client-secret-1" }, ErrUsage, "requires credential.token_url"},
 		{"duplicate auth param", func(o *Options) { o.AuthParams = []Param{{"prompt", "a"}, {"Prompt", "b"}} }, ErrUsage, "given twice"},
 		{"allowed auth param", func(o *Options) { o.AuthParams = []Param{{"access_type", "offline"}, {"prompt", "consent"}} }, nil, ""},
 	}

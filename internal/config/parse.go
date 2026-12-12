@@ -67,6 +67,7 @@ type rawCredential struct {
 	AuthStyle        string   `yaml:"auth_style"`
 	Issuer           string   `yaml:"issuer"`
 	CallbackPort     int      `yaml:"callback_port"`
+	Resource         string   `yaml:"resource"`
 	Header           string   `yaml:"header"`
 	ValueFile        string   `yaml:"value_file"`
 	Format           string   `yaml:"format"`
@@ -110,11 +111,35 @@ func Parse(data []byte) (Config, error) {
 		if errors.As(err, &te) && slices.ContainsFunc(te.Errors, func(s string) bool {
 			return strings.Contains(s, "not found in type")
 		}) {
-			return Config{}, fmt.Errorf("%w: %v", ErrUnknownKey, err)
+			return Config{}, fmt.Errorf("%w: %s", ErrUnknownKey, redactTypeError(te))
+		}
+		if te != nil {
+			return Config{}, fmt.Errorf("%w: %s", ErrInvalid, redactTypeError(te))
 		}
 		return Config{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	return validate(raw)
+}
+
+// redactTypeError renders a yaml.v3 decode error without the values it
+// quotes. yaml.v3 writes "cannot unmarshal !!str `<value>` into <type>" with
+// up to 10 bytes of the value, so a secret pasted under a structural key (for
+// example credential: <token>) would reach stderr. Each such message keeps
+// its line number, YAML tag and Go target type only; other messages (unknown
+// or repeated keys) name keys, never values, and are kept.
+func redactTypeError(te *yaml.TypeError) string {
+	msgs := make([]string, len(te.Errors))
+	for i, m := range te.Errors {
+		head, rest, ok := strings.Cut(m, "cannot unmarshal ")
+		into := strings.LastIndex(rest, " into ")
+		if !ok || into < 0 {
+			msgs[i] = m
+			continue
+		}
+		tag, _, _ := strings.Cut(rest, " ")
+		msgs[i] = head + "cannot unmarshal " + tag + " value into " + rest[into+len(" into "):]
+	}
+	return "yaml: unmarshal errors:\n  " + strings.Join(msgs, "\n  ")
 }
 
 // findInlineSecret walks the YAML tree and returns ErrInlineSecret for the
@@ -167,14 +192,18 @@ func validate(raw rawConfig) (Config, error) {
 	if cfg.Listen == "" {
 		cfg.Listen = DefaultListen
 	}
+	// The parse error is not wrapped: it quotes the value.
 	if _, _, err := net.SplitHostPort(cfg.Listen); err != nil {
-		return Config{}, fmt.Errorf("%w: listen: %v", ErrInvalid, err)
+		return Config{}, fmt.Errorf("%w: listen must be host:port, such as :8080", ErrInvalid)
 	}
 	if cfg.StateDir == "" {
 		cfg.StateDir = DefaultStateDir
 	}
 	if !filepath.IsAbs(cfg.StateDir) || filepath.Clean(cfg.StateDir) != cfg.StateDir {
 		return Config{}, fmt.Errorf("%w: state_dir must be an absolute, clean path", ErrInvalid)
+	}
+	if err := checkSecretPath("age_identity_file", cfg.AgeIdentityFile); err != nil {
+		return Config{}, err
 	}
 	if len(raw.Providers) == 0 {
 		return Config{}, fmt.Errorf("%w: at least one provider is required", ErrInvalid)
@@ -196,6 +225,9 @@ func validate(raw rawConfig) (Config, error) {
 		if rp.InboundTokenFile == "" {
 			return Config{}, fmt.Errorf("%w: %s.inbound_token_file is required", ErrInvalid, where)
 		}
+		if err := checkSecretPath(where+".inbound_token_file", rp.InboundTokenFile); err != nil {
+			return Config{}, err
+		}
 		// S10: one inbound token per provider. LoadSecrets also compares the values.
 		if j, dup := tokenFiles[filepath.Clean(rp.InboundTokenFile)]; dup {
 			return Config{}, fmt.Errorf("%w: %s.inbound_token_file is also providers[%d].inbound_token_file; each provider needs its own inbound token", ErrInvalid, where, j)
@@ -210,6 +242,11 @@ func validate(raw rawConfig) (Config, error) {
 		routes, err := validateRoutes(where, rp.Routes, cfg.Providers, cfg.AllowInsecureLoopback)
 		if err != nil {
 			return Config{}, err
+		}
+		if cred.Type == CredentialOAuth2Refresh && cred.OAuth2.Resource == "" {
+			if cred.OAuth2.Resource, err = defaultResource(where, routes); err != nil {
+				return Config{}, err
+			}
 		}
 		cfg.Providers = append(cfg.Providers, Provider{
 			Name:             rp.Name,
@@ -237,6 +274,17 @@ func validateCredential(where string, rc rawCredential, allowLoopback bool) (Cre
 		if err := CheckURL(where+".token_url", rc.TokenURL, allowLoopback); err != nil {
 			return Credential{}, err
 		}
+		if rc.Resource != "" {
+			if err := CheckURL(where+".resource", rc.Resource, allowLoopback); err != nil {
+				return Credential{}, err
+			}
+		}
+		if err := checkSecretPath(where+".client_secret_file", rc.ClientSecretFile); err != nil {
+			return Credential{}, err
+		}
+		if err := checkSecretPath(where+".refresh_token_file", rc.RefreshTokenFile); err != nil {
+			return Credential{}, err
+		}
 		if slices.Contains(rc.Scopes, "") {
 			return Credential{}, fmt.Errorf("%w: %s.scopes must not contain empty entries", ErrInvalid, where)
 		}
@@ -260,6 +308,7 @@ func validateCredential(where string, rc rawCredential, allowLoopback bool) (Cre
 			AuthStyle:        style,
 			Issuer:           rc.Issuer,
 			CallbackPort:     rc.CallbackPort,
+			Resource:         rc.Resource,
 		}}, nil
 
 	case CredentialStatic:
@@ -267,12 +316,15 @@ func validateCredential(where string, rc rawCredential, allowLoopback bool) (Cre
 			"token_url": rc.TokenURL != "", "client_id": rc.ClientID != "",
 			"client_secret_file": rc.ClientSecretFile != "", "refresh_token_file": rc.RefreshTokenFile != "",
 			"scopes": rc.Scopes != nil, "auth_style": rc.AuthStyle != "", "issuer": rc.Issuer != "",
-			"callback_port": rc.CallbackPort != 0,
+			"callback_port": rc.CallbackPort != 0, "resource": rc.Resource != "",
 		}); err != nil {
 			return Credential{}, err
 		}
 		if rc.ValueFile == "" {
 			return Credential{}, fmt.Errorf("%w: %s.value_file is required", ErrInvalid, where)
+		}
+		if err := checkSecretPath(where+".value_file", rc.ValueFile); err != nil {
+			return Credential{}, err
 		}
 		s := Static{Header: rc.Header, ValueFile: rc.ValueFile, Format: rc.Format}
 		if s.Header == "" {
@@ -297,6 +349,30 @@ func validateCredential(where string, rc rawCredential, allowLoopback bool) (Cre
 	default:
 		return Credential{}, fmt.Errorf("%w: %s.type must be oauth2_refresh or static", ErrInvalid, where)
 	}
+}
+
+// checkSecretPath requires a secret file path (key names it) to be absolute.
+// A secret pasted in place of its path then fails here, and the error never
+// quotes it; a relative path would instead reach a "file not found" error
+// that prints it.
+func checkSecretPath(key, p string) error {
+	if p != "" && !filepath.IsAbs(p) {
+		return fmt.Errorf("%w: %s must be an absolute path", ErrInvalid, key)
+	}
+	return nil
+}
+
+// defaultResource returns the RFC 8707 resource of an oauth2 provider that
+// sets no credential.resource: the upstream its routes share. Routes with
+// different upstreams need an explicit resource, so the audience the token is
+// requested for never depends on route order.
+func defaultResource(where string, routes []Route) (string, error) {
+	for _, r := range routes[1:] {
+		if r.Upstream != routes[0].Upstream {
+			return "", fmt.Errorf("%w: %s.credential.resource is required when the provider's routes have different upstreams", ErrInvalid, where)
+		}
+	}
+	return routes[0].Upstream, nil
 }
 
 // rejectSet returns an error naming the first (sorted) key that is set but

@@ -5,6 +5,7 @@ package consent
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -53,6 +54,12 @@ type fakeAS struct {
 	tokenRedirect      bool
 	tokenStatus        int
 	tokenBody          string
+	metadataRedirect   bool   // 9728 metadata answers 302
+	metadataPad        int    // bytes of padding added to the 9728 metadata body
+	extraAS            bool   // 9728 lists a second authorization server
+	dcrStatus          int    // non-zero replaces DCR's 201
+	dcrResponse        string // non-empty replaces DCR's JSON body
+	dcrRedirect        bool   // DCR answers 307
 
 	mu            sync.Mutex
 	dcrBody       map[string]any
@@ -89,6 +96,10 @@ func (f *fakeAS) serve(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
+		if f.metadataRedirect {
+			http.Redirect(w, r, f.srv.URL+"/redirect-target", http.StatusFound)
+			return
+		}
 		res := f.resource()
 		if f.resourceOverride != "" {
 			res = f.resourceOverride
@@ -97,7 +108,12 @@ func (f *fakeAS) serve(w http.ResponseWriter, r *http.Request) {
 		if f.rootIssuer {
 			as = f.srv.URL + "/"
 		}
-		writeJSON(200, map[string]any{"resource": res, "authorization_servers": []string{as}, "scopes_supported": []string{"data:read"}})
+		servers := []string{as}
+		if f.extraAS {
+			servers = append(servers, "https://second-as.example/")
+		}
+		writeJSON(200, map[string]any{"resource": res, "authorization_servers": servers, "scopes_supported": []string{"data:read"},
+			"padding": strings.Repeat("x", f.metadataPad)})
 	case "/.well-known/oauth-authorization-server/o", "/.well-known/oauth-authorization-server":
 		if (r.URL.Path == "/.well-known/oauth-authorization-server") != f.rootIssuer {
 			http.NotFound(w, r)
@@ -122,6 +138,16 @@ func (f *fakeAS) serve(w http.ResponseWriter, r *http.Request) {
 		})
 	case "/o/register/":
 		_ = json.NewDecoder(r.Body).Decode(&f.dcrBody)
+		switch {
+		case f.dcrRedirect:
+			http.Redirect(w, r, f.srv.URL+"/redirect-target", http.StatusTemporaryRedirect)
+			return
+		case f.dcrStatus != 0 || f.dcrResponse != "":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(cmp.Or(f.dcrStatus, http.StatusCreated))
+			_, _ = io.WriteString(w, f.dcrResponse)
+			return
+		}
 		redirects := f.dcrRedirects
 		if redirects == nil {
 			for _, u := range f.dcrBody["redirect_uris"].([]any) {
@@ -309,9 +335,9 @@ func TestDiscoveryRegisterHappyPath(t *testing.T) {
 	if strings.Contains(stderr, `"kind"`) || !strings.Contains(stderr, "Open this URL") {
 		t.Errorf("stderr = %q", stderr)
 	}
-	// No --scopes: all of scopes_supported is requested, with a note; the
+	// No credential.scopes: all of scopes_supported is requested, with a note; the
 	// token response has no scope member, so no narrowing warning.
-	if !strings.Contains(stderr, "No --scopes given; requesting the resource's scopes_supported: data:read") || strings.Contains(stderr, "Warning") {
+	if !strings.Contains(stderr, "No credential.scopes configured; requesting the resource's scopes_supported: data:read") || strings.Contains(stderr, "Warning") {
 		t.Errorf("stderr lacks the default-scopes note or warns: %q", stderr)
 	}
 
@@ -421,7 +447,7 @@ func TestRejectionsBeforeRedeem(t *testing.T) {
 		{"resource mismatch", func(f *fakeAS, _ *Options) { f.resourceOverride = f.srv.URL + "/other" }, true, ErrResourceMismatch, ""},
 		{"http endpoint without loopback allowance", func(*fakeAS, *Options) {}, false, ErrInsecureEndpoint, ""},
 		{"non-loopback http token endpoint", func(f *fakeAS, _ *Options) { f.tokenEndpoint = "http://as.example/token" }, true, ErrInsecureEndpoint, ""},
-		{"http --token-url", func(_ *fakeAS, o *Options) {
+		{"http credential.token_url", func(_ *fakeAS, o *Options) {
 			o.Register, o.ClientID, o.ClientSecret, o.TokenURL = false, "cid", fakeClientSecret, "http://as.example/token"
 		}, true, ErrInsecureEndpoint, ""},
 		{"no S256", func(f *fakeAS, _ *Options) { f.challengeMethods = []string{"plain"} }, true, ErrDiscovery, ""},
@@ -555,7 +581,7 @@ func TestNarrowerGrantRecordsGrantedScopes(t *testing.T) {
 	if err != nil || strings.Join(env.Scopes, " ") != "data:read" {
 		t.Errorf("envelope scopes = %v, %v; want the granted [data:read]", env.Scopes, err)
 	}
-	if !strings.Contains(b.text(), "Warning: the authorization server granted fewer scopes than requested; not granted: data:write") {
+	if !strings.Contains(b.text(), "Warning: the authorization server granted different scopes than requested (not granted: data:write; not requested: ). The envelope records the granted scopes: data:read.") {
 		t.Errorf("stderr lacks the narrower-grant warning: %q", b.text())
 	}
 	f.mu.Lock()
@@ -597,7 +623,22 @@ func TestNonTCPListenerIsAnError(t *testing.T) {
 	}
 }
 
-func TestCallbackTimeout(t *testing.T) {
+// cancelOnURL is a Stderr writer that cancels the run once the authorize URL
+// is printed, so the context ends while Run waits for the callback, not
+// during discovery.
+type cancelOnURL struct {
+	h      *testutil.Hygiene
+	cancel context.CancelFunc
+}
+
+func (c cancelOnURL) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("/o/authorize/")) {
+		c.cancel()
+	}
+	return c.h.Write(p)
+}
+
+func TestCallbackWaitEndsWithContext(t *testing.T) {
 	h := testutil.NewHygiene(t)
 	f := newFakeAS(t)
 	var lc net.ListenConfig
@@ -605,11 +646,115 @@ func TestCallbackTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// h, not a browser: nobody opens the URL.
-	_, err = Run(ctx, Options{Instance: "readwise", Resource: f.resource(), Register: true}, Deps{Listener: ln, Stderr: h, AllowInsecureLoopback: true})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("err = %v, want deadline exceeded", err)
+	// Nobody opens the URL; the context ends the wait.
+	_, err = Run(ctx, Options{Instance: "readwise", Resource: f.resource(), Register: true}, Deps{Listener: ln, Stderr: cancelOnURL{h, cancel}, AllowInsecureLoopback: true})
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "waiting for the authorization callback") {
+		t.Errorf("err = %v, want the callback wait cancelled", err)
+	}
+}
+
+// A grant broader than the request (Google's include_granted_scopes) is
+// recorded and the operator is told the exact list to configure.
+func TestBroaderGrantWarnsWithGrantedList(t *testing.T) {
+	f := newFakeAS(t)
+	f.tokenBody = `{"access_token":"` + fakeAccess + `","token_type":"Bearer","refresh_token":"` + fakeRefresh + `","scope":"data:read extra:old"}`
+	o := Options{Instance: "todoist", Resource: f.resource(), Register: true, Scopes: []string{"data:read"}}
+	out, b, err := runFlow(t, f, o, true)
+	if err != nil {
+		t.Fatalf("Run: %v\nstderr:\n%s", err, b.text())
+	}
+	env, err := envelope.Decode(out)
+	if err != nil || strings.Join(env.Scopes, " ") != "data:read extra:old" {
+		t.Errorf("envelope scopes = %v, %v; want the granted set", env.Scopes, err)
+	}
+	if !strings.Contains(b.text(), "(not granted: ; not requested: extra:old). The envelope records the granted scopes: data:read extra:old. credential.scopes must list exactly these.") {
+		t.Errorf("stderr lacks the broader-grant warning: %q", b.text())
+	}
+}
+
+// Discovery and registration failures abort before the browser step.
+func TestDiscoveryAndRegistrationFailures(t *testing.T) {
+	cases := []struct {
+		name   string
+		setup  func(*fakeAS)
+		want   error
+		reason string
+	}{
+		{"no 9728 metadata and no overrides", func(f *fakeAS) { f.noResourceMetadata = true }, ErrDiscovery, "HTTP 404"},
+		{"9728 redirect not followed", func(f *fakeAS) { f.metadataRedirect = true }, ErrDiscovery, "redirect (HTTP 302), which is not followed"},
+		{"9728 body over the cap", func(f *fakeAS) { f.metadataPad = maxBody }, ErrDiscovery, "response larger than"},
+		{"dcr error status", func(f *fakeAS) {
+			f.dcrStatus, f.dcrResponse = http.StatusBadRequest, `{"error":"invalid_redirect_uri","error_description":"no\u001b[31m"}`
+		}, ErrRegistration, "HTTP 400: invalid_redirect_uri: no[31m"},
+		{"dcr without client_id", func(f *fakeAS) { f.dcrResponse = `{"redirect_uris":[]}` }, ErrRegistration, "no client_id"},
+		{"dcr redirect not followed", func(f *fakeAS) { f.dcrRedirect = true }, ErrRegistration, "redirect (HTTP 307)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeAS(t)
+			tc.setup(f)
+			out, b, err := runFlow(t, f, Options{Instance: "readwise", Resource: f.resource(), Register: true}, true)
+			if !errors.Is(err, tc.want) || out != nil || !strings.Contains(err.Error(), tc.reason) || strings.ContainsAny(err.Error(), "\x1b") {
+				t.Fatalf("Run = %q, %v; want %v mentioning %q", out, err, tc.want, tc.reason)
+			}
+			if strings.Contains(b.text(), "authorize") {
+				t.Error("the authorize URL was printed after a discovery or registration failure")
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.redirectHits != 0 || f.tokenRequests != 0 {
+				t.Errorf("redirect target hits=%d token requests=%d, want 0", f.redirectHits, f.tokenRequests)
+			}
+		})
+	}
+}
+
+func TestSeveralAuthorizationServersNoted(t *testing.T) {
+	f := newFakeAS(t)
+	f.extraAS = true
+	out, b, err := runFlow(t, f, Options{Instance: "readwise", Resource: f.resource(), Register: true}, true)
+	if err != nil || out == nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(b.text(), "The resource lists 2 authorization servers; using the first, "+f.issuer()+".") {
+		t.Errorf("stderr lacks the several-servers note: %q", b.text())
+	}
+}
+
+// TestCallbackHandlerAnswers covers each answer of the loopback handler.
+func TestCallbackHandlerAnswers(t *testing.T) {
+	results := make(chan result, 1)
+	h := callbackHandler(Callback{State: "s-1"}, results)
+	get := func(method, target string) int {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), method, target, nil))
+		if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s %s lacks the no-store/nosniff headers", method, target)
+		}
+		return rec.Code
+	}
+	for _, c := range []struct {
+		method, target string
+		want           int
+	}{
+		{http.MethodGet, "/other?state=s-1&code=c", http.StatusNotFound},
+		{http.MethodPost, "/callback?state=s-1&code=c", http.StatusNotFound},
+		{http.MethodGet, "/callback", http.StatusBadRequest},
+		{http.MethodGet, "/callback?state=s-1&code=" + fakeCode, http.StatusOK},
+		{http.MethodGet, "/callback?state=s-1&code=" + fakeCode, http.StatusConflict},
+	} {
+		if got := get(c.method, c.target); got != c.want {
+			t.Errorf("%s %s = %d, want %d", c.method, c.target, got, c.want)
+		}
+	}
+	if r := <-results; r.err != nil || r.code != fakeCode {
+		t.Fatalf("result = %q, %v", r.code, r.err)
+	}
+	select {
+	case r := <-results:
+		t.Fatalf("a second result was sent: %v", r)
+	default:
 	}
 }

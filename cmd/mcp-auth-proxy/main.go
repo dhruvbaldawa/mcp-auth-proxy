@@ -42,6 +42,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "serve":
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 		defer stop()
+		// Restore default signal handling once shutdown starts, so a second
+		// signal kills a shutdown that hangs.
+		context.AfterFunc(ctx, stop)
 		return runServe(ctx, args[1:], stdout, stderr, defaultServeDeps())
 	case "-h", "-help", "--help", "help":
 		usage(stderr)
@@ -62,6 +65,6 @@ Usage:
 
 Subcommands:
   serve     run the proxy
-  consent   obtain an upstream OAuth refresh token (run on a laptop)
+  consent   authorize an oauth2_refresh provider and write its encrypted state
 `, version)
 }

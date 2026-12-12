@@ -45,9 +45,10 @@ func recoverPanics(next http.Handler) http.Handler {
 	})
 }
 
-// logRequests writes one JSON line per request (route, method, tool,
-// decision, status, upstream status, latency; never headers, bodies or
-// credentials) and reports the end of routed requests to the Observer.
+// logRequests writes one JSON line per request (the provider whose inbound
+// token was presented, route, method, tool, decision, status, upstream
+// status, latency; never headers, bodies or credentials) and reports the end
+// of routed requests to the Observer.
 func logRequests(log *slog.Logger, now func() time.Time) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,6 +61,7 @@ func logRequests(log *slog.Logger, now func() time.Time) func(http.Handler) http
 					rec.obs.RequestEnd(rec.obsCtx, rec.request(), rec.decision, rec.status, latency)
 				}
 				log.LogAttrs(r.Context(), slog.LevelInfo, "request",
+					slog.String("provider", rec.provider),
 					slog.String("route", truncate(rec.route)),
 					slog.String("method", ""),
 					slog.String("tool", ""),
@@ -101,11 +103,16 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // limit allows at most n requests through at once; the rest get 503 at once
-// instead of queueing.
+// instead of queueing. GET requests (long-lived SSE streams) have a budget of
+// n of their own, so open streams can never starve POSTs.
 func limit(n int) func(http.Handler) http.Handler {
-	sem := make(chan struct{}, n)
+	calls, streams := make(chan struct{}, n), make(chan struct{}, n)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sem := calls
+			if r.Method == http.MethodGet {
+				sem = streams
+			}
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()

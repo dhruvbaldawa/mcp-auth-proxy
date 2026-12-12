@@ -119,7 +119,7 @@ func buildServer(ctx context.Context, cfgPath string, log *slog.Logger, d serveD
 		}
 		providers = append(providers, pp)
 	}
-	h, err := proxy.New(providers, proxy.Deps{Transport: d.transport, Logger: log})
+	h, err := proxy.New(providers, proxy.Deps{Transport: d.transport, Logger: log, UserAgent: "mcp-auth-proxy/" + version})
 	if err != nil {
 		return nil, nil, err
 	}

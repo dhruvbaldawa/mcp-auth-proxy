@@ -11,8 +11,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/config"
@@ -100,9 +103,51 @@ func NewTokenClient(timeout time.Duration) *http.Client {
 	}
 }
 
+// formParam is a transport decorator that sets key=value in the form body of
+// every POST it sends. x/oauth2 builds the refresh request itself and offers
+// no extra parameters, so the RFC 8707 resource is added here. Its errors are
+// fixed text: url.ParseQuery's would quote the body, which holds the refresh
+// token.
+type formParam struct {
+	base       http.RoundTripper // nil means http.DefaultTransport
+	key, value string
+}
+
+// errFormBody is returned when a token request body cannot be rewritten.
+var errFormBody = errors.New("credential: token request body is not a form")
+
+// RoundTrip sends a copy of req whose form body also carries key=value.
+func (t formParam) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if req.Method != http.MethodPost || req.Body == nil {
+		return base.RoundTrip(req)
+	}
+	b, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	if err != nil {
+		return nil, errFormBody
+	}
+	form, err := url.ParseQuery(string(b))
+	if err != nil {
+		return nil, errFormBody
+	}
+	form.Set(t.key, t.value)
+	body := form.Encode()
+	out := req.Clone(req.Context())
+	out.Body = io.NopCloser(strings.NewReader(body))
+	out.ContentLength = int64(len(body))
+	out.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(body)), nil }
+	return base.RoundTrip(out)
+}
+
 // Deps are the I/O edges of an oauth2 source; zero values get defaults.
 type Deps struct {
-	// Client talks to the token endpoint; nil means NewTokenClient(DefaultTokenTimeout).
+	// Client talks to the token endpoint; nil means
+	// NewTokenClient(DefaultTokenTimeout). The source uses a copy, with
+	// DefaultTokenTimeout when Client has no timeout.
 	Client *http.Client
 	// Now is the clock for the forced-refresh rate limit and the failure
 	// backoff; nil means time.Now.

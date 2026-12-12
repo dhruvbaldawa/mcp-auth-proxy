@@ -71,6 +71,7 @@ providers:
       client_id: todoist-client
       scopes: [data:read]
       callback_port: 53682
+      resource: %s
     routes:
       - prefix: /todoist
         upstream: %s
@@ -93,7 +94,7 @@ providers:
     routes:
       - prefix: /static
         upstream: https://static.example/mcp
-`, idPath, stateDir, tokenURL, upstream, secret))
+`, idPath, stateDir, tokenURL, upstream, upstream, secret))
 	return consentFixture{dir: dir, cfgPath: cfg, stateDir: stateDir, id: id}
 }
 
@@ -247,6 +248,19 @@ func TestConsentOptionsComeFromConfig(t *testing.T) {
 	}
 }
 
+// TestConsentResourceComesFromCredential checks that consent sends
+// credential.resource, not the first route's upstream.
+func TestConsentResourceComesFromCredential(t *testing.T) {
+	fx := newConsentFixture(t, "https://todoist.com/oauth/access_token", "https://ai.todoist.net/mcp")
+	cfg := writeFile(t, fx.dir, "resource.yaml", strings.Replace(mustRead(t, fx.cfgPath), "resource: https://ai.todoist.net/mcp", "resource: https://second.example/mcp", 1))
+	h := consentHygiene(t, fx.id)
+	s := &stubDeps{runErr: consent.ErrStateMismatch}
+	_ = runConsent([]string{"--config", cfg, "--provider", "todoist"}, io.Discard, h, s.deps())
+	if !s.ran || s.gotOpts.Resource != "https://second.example/mcp" {
+		t.Fatalf("ran = %v resource = %q; stderr %s", s.ran, s.gotOpts.Resource, h.Output())
+	}
+}
+
 func TestConsentWritesEncryptedState(t *testing.T) {
 	const tokenURL = "https://todoist.com/oauth/access_token"
 	fx := newConsentFixture(t, tokenURL, "https://ai.todoist.net/mcp")
@@ -315,9 +329,9 @@ func TestConsentRefusesUnbindableGrant(t *testing.T) {
 		args        []string
 		mutate      func(*envelope.Envelope)
 	}{
-		{"extra granted scope", "scopes", nil, func(e *envelope.Envelope) { e.Scopes = []string{"data:read", "data:delete"} }},
-		{"client_id differs without --register", "client_id", nil, func(e *envelope.Envelope) { e.ClientID = "other-client" }},
-		{"extra granted scope with --register", "scopes", []string{"--register"}, func(e *envelope.Envelope) {
+		{"extra granted scope", "envelope does not match config: scopes", nil, func(e *envelope.Envelope) { e.Scopes = []string{"data:read", "data:delete"} }},
+		{"client_id differs without --register", "envelope does not match config: client_id", nil, func(e *envelope.Envelope) { e.ClientID = "other-client" }},
+		{"extra granted scope with --register", "envelope does not match config: scopes", []string{"--register"}, func(e *envelope.Envelope) {
 			e.ClientID = "dcr-client"
 			e.Scopes = []string{"data:read", "data:delete"}
 		}},
@@ -365,20 +379,44 @@ func TestConsentRegisterWritesNewClientState(t *testing.T) {
 // resource and authorization server, with a fake browser following the
 // printed URL, and checks the state file the command writes.
 func TestConsentEndToEnd(t *testing.T) {
-	as := newFakeAuthServer(t)
+	as := newFakeAuthServer(t, "data:read")
 	fx := newConsentFixture(t, as.URL+"/token", as.URL+"/mcp")
 	h := consentHygiene(t, fx.id)
-	d := defaultConsentDeps()
-	d.allowInsecureLoopback = true
 	var stdout bytes.Buffer
-	code := runConsent([]string{"--config", fx.cfgPath, "--provider", "todoist", "--port", "0"}, &stdout, &browserWriter{h: h}, d)
-	if code != exitOK {
+	if code := runE2EConsent(fx, &stdout, h); code != exitOK {
 		t.Fatalf("code = %d; stderr %s", code, h.Output())
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("stdout = %q", stdout.String())
 	}
 	assertState(t, fx, filepath.Join(fx.stateDir, "todoist.age"))
+}
+
+// TestConsentEndToEndRefusesBroaderGrant checks that a real flow whose
+// server grants an unrequested scope warns, exits 1 and writes no state.
+func TestConsentEndToEndRefusesBroaderGrant(t *testing.T) {
+	as := newFakeAuthServer(t, "data:read data:delete")
+	fx := newConsentFixture(t, as.URL+"/token", as.URL+"/mcp")
+	h := consentHygiene(t, fx.id)
+	var stdout bytes.Buffer
+	if code := runE2EConsent(fx, &stdout, h); code != exitError {
+		t.Fatalf("code = %d; stderr %s", code, h.Output())
+	}
+	out := h.Output()
+	if !strings.Contains(out, "not requested: data:delete") || !strings.Contains(out, "envelope does not match config: scopes") || !strings.Contains(out, "no state was written") {
+		t.Fatalf("stderr = %q", out)
+	}
+	if stdout.Len() != 0 || len(dirNames(t, fx.stateDir)) != 0 {
+		t.Fatalf("stdout = %q, state dir = %q; want neither", stdout.String(), dirNames(t, fx.stateDir))
+	}
+}
+
+// runE2EConsent runs the real consent flow for the fixture's todoist provider
+// on a free port, with a fake browser following the printed URL.
+func runE2EConsent(fx consentFixture, stdout io.Writer, h *testutil.Hygiene) int {
+	d := defaultConsentDeps()
+	d.allowInsecureLoopback = true
+	return runConsent([]string{"--config", fx.cfgPath, "--provider", "todoist", "--port", "0"}, stdout, &browserWriter{h: h}, d)
 }
 
 // assertState checks that path is the only file in the state directory, is
@@ -416,8 +454,9 @@ func assertState(t *testing.T, fx consentFixture, path string) {
 
 // newFakeAuthServer serves RFC 9728 metadata for /mcp, RFC 8414 metadata at
 // the root issuer, an authorize endpoint that redirects straight back with a
-// code, and a token endpoint that redeems it for fakeConsentToken.
-func newFakeAuthServer(t *testing.T) *httptest.Server {
+// code, and a token endpoint that redeems it for fakeConsentToken granting
+// scope.
+func newFakeAuthServer(t *testing.T, scope string) *httptest.Server {
 	t.Helper()
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -445,7 +484,7 @@ func newFakeAuthServer(t *testing.T) *httptest.Server {
 				http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
 				return
 			}
-			writeJSON(map[string]any{"access_token": "fake-access-e2e-token", "token_type": "Bearer", "refresh_token": fakeConsentToken, "scope": "data:read"})
+			writeJSON(map[string]any{"access_token": "fake-access-e2e-token", "token_type": "Bearer", "refresh_token": fakeConsentToken, "scope": scope})
 		default:
 			http.NotFound(w, r)
 		}

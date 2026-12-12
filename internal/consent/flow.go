@@ -118,7 +118,7 @@ type endpoints struct {
 // run is Run after the inputs are settled.
 func (f *flow) run(ctx context.Context) (Result, error) {
 	allow := f.d.AllowInsecureLoopback
-	for _, e := range [][2]string{{"--resource", f.o.Resource}, {"--auth-url", f.o.AuthURL}, {"--token-url", f.o.TokenURL}} {
+	for _, e := range [][2]string{{"credential.resource", f.o.Resource}, {"--auth-url", f.o.AuthURL}, {"credential.token_url", f.o.TokenURL}} {
 		if e[1] != "" {
 			if err := CheckEndpoint(e[0], e[1], allow); err != nil {
 				return Result{}, err
@@ -138,7 +138,7 @@ func (f *flow) run(ctx context.Context) (Result, error) {
 	scopes := f.o.Scopes
 	if len(scopes) == 0 && prm != nil && len(prm.ScopesSupported) > 0 {
 		scopes = prm.ScopesSupported
-		f.say("No --scopes given; requesting the resource's scopes_supported: %s", Sanitize(strings.Join(scopes, " ")))
+		f.say("No credential.scopes configured; requesting the resource's scopes_supported: %s", Sanitize(strings.Join(scopes, " ")))
 	}
 	resource := ""
 	if prm != nil || ep.resourceParam {
@@ -189,8 +189,12 @@ func (f *flow) run(ctx context.Context) (Result, error) {
 	granted := scopes
 	if g := strings.Fields(grantedScope); len(g) > 0 {
 		granted = g
-		if missing := missingScopes(scopes, g); len(missing) > 0 {
-			f.say("Warning: the authorization server granted fewer scopes than requested; not granted: %s. The envelope records the granted scopes.", Sanitize(strings.Join(missing, " ")))
+		notGranted, notRequested := missingScopes(scopes, g), missingScopes(g, scopes)
+		if len(notGranted)+len(notRequested) > 0 {
+			// Serve binds the state to credential.scopes, so the operator
+			// needs the exact granted list.
+			f.say("Warning: the authorization server granted different scopes than requested (not granted: %s; not requested: %s). The envelope records the granted scopes: %s. credential.scopes must list exactly these.",
+				Sanitize(strings.Join(notGranted, " ")), Sanitize(strings.Join(notRequested, " ")), Sanitize(strings.Join(g, " ")))
 		}
 	}
 	f.say("Authorization complete.")
@@ -203,12 +207,11 @@ func (f *flow) run(ctx context.Context) (Result, error) {
 	}, nil
 }
 
-// missingScopes returns the requested scopes absent from granted, in request
-// order.
-func missingScopes(requested, granted []string) []string {
+// missingScopes returns the scopes in want absent from have, in want's order.
+func missingScopes(want, have []string) []string {
 	var missing []string
-	for _, s := range requested {
-		if !slices.Contains(granted, s) {
+	for _, s := range want {
+		if !slices.Contains(have, s) {
 			missing = append(missing, s)
 		}
 	}
@@ -241,7 +244,7 @@ func Output(env envelope.Envelope, clientSecret string) ([]byte, error) {
 }
 
 // resourceMetadata fetches RFC 9728 metadata. A 404 is tolerated only when
-// both --auth-url and --token-url are given; it then returns nil.
+// both --auth-url and credential.token_url are given; it then returns nil.
 func (f *flow) resourceMetadata(ctx context.Context) (*ResourceMetadata, error) {
 	u, err := WellKnownURL(f.o.Resource, ResourceMetadataSuffix)
 	if err != nil {
@@ -252,7 +255,7 @@ func (f *flow) resourceMetadata(ctx context.Context) (*ResourceMetadata, error) 
 		return nil, err
 	}
 	if status == http.StatusNotFound && f.o.AuthURL != "" && f.o.TokenURL != "" {
-		f.say("No protected-resource metadata at %s; using --auth-url and --token-url.", u)
+		f.say("No protected-resource metadata at %s; using --auth-url and credential.token_url.", u)
 		return nil, nil
 	}
 	if status != http.StatusOK {
@@ -266,8 +269,8 @@ func (f *flow) resourceMetadata(ctx context.Context) (*ResourceMetadata, error) 
 }
 
 // authServer settles the endpoints: RFC 8414 discovery for the resource's
-// first authorization server unless both --auth-url and --token-url are
-// given, with each flag overriding its discovered endpoint.
+// first authorization server unless both --auth-url and credential.token_url
+// are given, with each overriding its discovered endpoint.
 func (f *flow) authServer(ctx context.Context, prm *ResourceMetadata) (endpoints, error) {
 	var asID string
 	if prm != nil && len(prm.AuthorizationServers) > 0 {
@@ -279,12 +282,12 @@ func (f *flow) authServer(ctx context.Context, prm *ResourceMetadata) (endpoints
 	ep := endpoints{issuer: asID, authURL: f.o.AuthURL, tokenURL: f.o.TokenURL}
 	if f.o.AuthURL != "" && f.o.TokenURL != "" {
 		if f.o.Register {
-			return endpoints{}, fmt.Errorf("%w: --register needs a registration_endpoint from discovery; drop --auth-url or --token-url", ErrUsage)
+			return endpoints{}, fmt.Errorf("%w: --register needs a registration_endpoint from discovery; drop --auth-url", ErrUsage)
 		}
 		return ep, nil
 	}
 	if asID == "" {
-		return endpoints{}, fmt.Errorf("%w: the resource names no authorization server; pass --auth-url and --token-url", ErrDiscovery)
+		return endpoints{}, fmt.Errorf("%w: the resource names no authorization server; pass --auth-url and set credential.token_url", ErrDiscovery)
 	}
 	u, err := WellKnownURL(asID, AuthServerMetadataSuffix)
 	if err != nil {
@@ -419,37 +422,9 @@ type result struct {
 // probe) gets 400 and is ignored, so it cannot abort the run.
 func (f *flow) awaitCallback(ctx context.Context, cb Callback) (string, error) {
 	results := make(chan result, 1)
-	var once sync.Once
 	srv := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("Cache-Control", "no-store")
-			if r.URL.Path != "/callback" || r.Method != http.MethodGet {
-				http.NotFound(w, r)
-				return
-			}
-			q := r.URL.Query()
-			if !q.Has("state") && !q.Has("code") && !q.Has("error") {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, "Not an authorization response; still waiting.\n")
-				return
-			}
-			code, err := cb.Check(q)
-			first := false
-			once.Do(func() { results <- result{code, err}; first = true })
-			switch {
-			case !first:
-				w.WriteHeader(http.StatusConflict)
-				_, _ = io.WriteString(w, "This authorization was already handled.\n")
-			case err != nil:
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, "Authorization failed. See the terminal for details.\n")
-			default:
-				_, _ = io.WriteString(w, "Authorization received. You can close this tab.\n")
-			}
-		}),
+		Handler:           callbackHandler(cb, results),
 	}
 	go func() { _ = srv.Serve(f.d.Listener) }()
 	defer func() {
@@ -463,6 +438,42 @@ func (f *flow) awaitCallback(ctx context.Context, cb Callback) (string, error) {
 	case <-ctx.Done():
 		return "", fmt.Errorf("consent: waiting for the authorization callback: %w", ctx.Err())
 	}
+}
+
+// callbackHandler serves GET /callback: the first request carrying state,
+// code or error is checked against cb and its result sent on results (which
+// must have room for one); later ones get 409, a request carrying none of the
+// three gets 400 and is ignored, and any other path or method gets 404.
+func callbackHandler(cb Callback, results chan<- result) http.Handler {
+	var once sync.Once
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.URL.Path != "/callback" || r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		q := r.URL.Query()
+		if !q.Has("state") && !q.Has("code") && !q.Has("error") {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, "Not an authorization response; still waiting.\n")
+			return
+		}
+		code, err := cb.Check(q)
+		first := false
+		once.Do(func() { results <- result{code, err}; first = true })
+		switch {
+		case !first:
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, "This authorization was already handled.\n")
+		case err != nil:
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, "Authorization failed. See the terminal for details.\n")
+		default:
+			_, _ = io.WriteString(w, "Authorization received. You can close this tab.\n")
+		}
+	})
 }
 
 // tokenRequest holds the authorization code grant values.

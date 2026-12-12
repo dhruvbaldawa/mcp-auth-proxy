@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/config"
@@ -52,7 +54,7 @@ var forwardedResponseHeaders = []string{"Content-Type", "Mcp-Session-Id", "Mcp-P
 var reservedHeaders = func() map[string]bool {
 	m := map[string]bool{}
 	for _, h := range append(forwardedRequestHeaders,
-		"Host", "Content-Length", "Content-Encoding", "Transfer-Encoding", "Accept-Encoding",
+		"User-Agent", "Host", "Content-Length", "Content-Encoding", "Transfer-Encoding", "Accept-Encoding",
 		"Connection", "Keep-Alive", "Proxy-Connection", "Te", "Trailer", "Upgrade",
 	) {
 		m[http.CanonicalHeaderKey(h)] = true
@@ -82,10 +84,11 @@ func (e *upstreamError) Error() string { return "proxy: " + e.f.decision }
 
 // newReverseProxy returns the proxy for one route. Rewrite sends every request
 // to exactly up (no path suffix, no query, Host = up's host) with only the
-// allowlisted headers; ModifyResponse turns redirects and encoded bodies into
-// 502s and strips every response header outside the allowlist; ErrorHandler
-// writes the fixed 502 body. Streams flush on every write. cred is the route's
-// provider credential.
+// allowlisted headers and the proxy's User-Agent; ModifyResponse turns
+// redirects and encoded bodies into 502s and strips every response header
+// outside the allowlist; ErrorHandler writes the fixed 502 body and logs a
+// transport failure's class. Streams flush on every write. cred is the
+// route's provider credential.
 func newReverseProxy(rt config.Route, up *url.URL, cred credential.Source, d Deps) http.Handler {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -93,6 +96,7 @@ func newReverseProxy(rt config.Route, up *url.URL, cred credential.Source, d Dep
 			pr.Out.URL = &u
 			pr.Out.Host = ""
 			pr.Out.Header = outboundHeaders(pr.Out.Header, pr.In.Method)
+			pr.Out.Header.Set("User-Agent", d.UserAgent)
 			pr.Out.TransferEncoding = nil
 		},
 		Transport: &credentialTransport{
@@ -109,6 +113,10 @@ func newReverseProxy(rt config.Route, up *url.URL, cred credential.Source, d Dep
 			f := failUpstream
 			if ue, ok := errors.AsType[*upstreamError](err); ok {
 				f = ue.f
+			} else {
+				// A custom ErrorHandler bypasses ErrorLog; the class carries no
+				// request data.
+				d.Logger.Warn("upstream request failed", "route", truncate(rt.Prefix), "class", upstreamErrorClass(err))
 			}
 			f.write(w, r)
 		},
@@ -131,6 +139,29 @@ func outboundHeaders(h http.Header, method string) http.Header {
 		out.Set("Content-Type", "application/json")
 	}
 	return out
+}
+
+// upstreamErrorClass names the kind of transport failure err is, so an
+// upstream outage can be told apart from callers hanging up.
+func upstreamErrorClass(err error) string {
+	var dnsErr *net.DNSError
+	var certErr *tls.CertificateVerificationError
+	var recErr tls.RecordHeaderError
+	netErr, isNet := errors.AsType[net.Error](err)
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "client_canceled"
+	case errors.Is(err, context.DeadlineExceeded), isNet && netErr.Timeout():
+		return "timeout"
+	case errors.As(err, &dnsErr):
+		return "dns"
+	case errors.As(err, &certErr), errors.As(err, &recErr):
+		return "tls"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "conn_refused"
+	default:
+		return "other"
+	}
 }
 
 // filterResponse rejects redirects (S5) and non-identity Content-Encoding
