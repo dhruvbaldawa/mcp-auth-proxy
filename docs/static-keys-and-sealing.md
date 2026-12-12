@@ -17,7 +17,7 @@ mcp-auth-proxy set-key --config /etc/mcp-auth-proxy/config.yaml --provider conte
 # Piped, such as into a container. printf keeps the key off argv in shells
 # where printf is a builtin (bash, zsh).
 printf '%s' "$CONTEXT7_API_KEY" | ssh pastel docker exec -i mcp-auth-proxy \
-  mcp-auth-proxy set-key --config /etc/mcp-auth-proxy/config.yaml --provider context7
+  /mcp-auth-proxy set-key --config /etc/mcp-auth-proxy/config.yaml --provider context7
 ```
 
 - Input may end with one newline (LF or CRLF). `set-key` refuses empty input,
@@ -43,7 +43,7 @@ proxy's public recipient. No identity is needed there:
 ```sh
 # On the proxy host: print the proxy's public recipient (age1pq1…).
 # Host and container names here are examples.
-ssh pastel docker exec mcp-auth-proxy mcp-auth-proxy recipient --config /etc/mcp-auth-proxy/config.yaml
+ssh pastel docker exec mcp-auth-proxy /mcp-auth-proxy recipient --config /etc/mcp-auth-proxy/config.yaml
 
 # On the laptop, use a copy of the config whose state_dir points at a local
 # directory. age_identity_file is not read when --recipient is given.

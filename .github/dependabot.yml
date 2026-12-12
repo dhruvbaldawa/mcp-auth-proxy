@@ -5,6 +5,12 @@ updates:
     schedule:
       interval: weekly
 
+  # Builder and distroless image digests in the Dockerfile.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+
   - package-ecosystem: gomod
     directory: /
     schedule:

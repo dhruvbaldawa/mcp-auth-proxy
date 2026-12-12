@@ -1,0 +1,10 @@
+# Allowlist: the build needs only the module files and Go sources. Everything
+# else (.git, local secrets, *.age state, editor and agent directories) stays
+# out of the build context.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+**/*_test.go
+**/testdata/
