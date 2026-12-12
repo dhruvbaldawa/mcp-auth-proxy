@@ -102,6 +102,27 @@ func TestEncodeOmitsZeroRotatedAtAndRejectsInvalid(t *testing.T) {
 	}
 }
 
+// consent writes a fresh envelope with no seq; rotation's first write is seq 1.
+func TestZeroSeqOmittedAndMissingSeqAccepted(t *testing.T) {
+	hygiene(t)
+	e := validEnvelope()
+	e.Seq = 0
+	b, err := Encode(e)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if strings.Contains(string(b), `"seq"`) {
+		t.Fatalf("zero seq should be omitted: %s", b)
+	}
+	got, err := Decode(b)
+	if err != nil {
+		t.Fatalf("Decode without seq: %v", err)
+	}
+	if got.Seq != 0 || got.RefreshToken != fakeToken {
+		t.Fatalf("Decode without seq: seq=%d token ok=%v", got.Seq, got.RefreshToken == fakeToken)
+	}
+}
+
 func TestParseRefreshTokenFile(t *testing.T) {
 	hygiene(t)
 	raw, err := ParseRefreshTokenFile([]byte("\n  " + fakeToken + "\n"))

@@ -152,9 +152,13 @@ func findInlineSecret(n *yaml.Node, at string) error {
 	return nil
 }
 
+// ValidName reports whether name is a valid instance name, the config's
+// top-level name that refresh-token envelopes bind to.
+func ValidName(name string) bool { return namePattern.MatchString(name) }
+
 // validate checks the decoded config and applies defaults.
 func validate(raw rawConfig) (Config, error) {
-	if !namePattern.MatchString(raw.Name) {
+	if !ValidName(raw.Name) {
 		return Config{}, fmt.Errorf("%w: name is required and must match %s", ErrInvalid, namePattern)
 	}
 	cfg := Config{

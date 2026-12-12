@@ -1,5 +1,5 @@
 // ABOUTME: CLI entry point for mcp-auth-proxy: subcommand dispatch and usage.
-// ABOUTME: serve and consent are stubs until their milestone commits land.
+// ABOUTME: consent is wired in consent.go; serve is a stub until commit 6.
 
 // Command mcp-auth-proxy is a credential-injecting, allowlisting reverse proxy
 // for remote MCP servers. main only wires; dispatch lives in run.
@@ -28,13 +28,15 @@ func main() {
 // run dispatches a subcommand and returns the process exit code.
 // stdout is reserved for machine-readable output (consent's JSON);
 // all human-facing text goes to stderr.
-func run(args []string, _, stderr io.Writer) int {
+func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		usage(stderr)
 		return exitUsage
 	}
 	switch args[0] {
-	case "serve", "consent":
+	case "consent":
+		return runConsent(args[1:], stdout, stderr, defaultConsentDeps())
+	case "serve":
 		_, _ = fmt.Fprintf(stderr, "mcp-auth-proxy: %s: not implemented\n", args[0])
 		return exitError
 	case "-h", "-help", "--help", "help":

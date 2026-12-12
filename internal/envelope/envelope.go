@@ -55,7 +55,9 @@ type Envelope struct {
 	Scopes       []string  `json:"scopes"`
 	RefreshToken string    `json:"refresh_token"`
 	RotatedAt    time.Time `json:"rotated_at,omitzero"`
-	Seq          uint64    `json:"seq"`
+	// Seq is omitted when zero: consent's fresh envelope has no rotation yet,
+	// and rotation always writes seq >= 1.
+	Seq uint64 `json:"seq,omitempty"`
 }
 
 // String describes e without the refresh token.
