@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # release.yml runs this same Check on the tagged commit before publishing.
+  workflow_call:
 
 permissions: {}
 
@@ -42,3 +44,25 @@ jobs:
 
       - name: Vulnerability check
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  # A no-push build of the release Dockerfile plus the hardened-run smoke test,
+  # so a broken digest pin or .dockerignore allowlist shows up before a tag.
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The smoke test generates a throwaway age identity with go run.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Build image
+        run: docker build --build-arg VERSION=v0.0.0-ci -t mcp-auth-proxy:ci .
+
+      - name: Smoke test
+        run: bash scripts/smoke-image.sh mcp-auth-proxy:ci

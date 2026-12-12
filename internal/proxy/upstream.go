@@ -167,9 +167,9 @@ func upstreamErrorClass(err error) string {
 
 // filterResponse returns route rt's ModifyResponse. It rejects redirects (S5)
 // and any Content-Encoding other than identity or gzip (S4), keeps only the
-// allowlisted response headers (each at most once), drops trailers, and hands
-// the body to transformBody for the type, size, idle, tools/list and
-// reflection rules.
+// allowlisted response headers (each at most once, and none carrying the
+// credential, S11), drops trailers, and hands the body to transformBody for
+// the type, size, idle, tools/list and reflection rules.
 func filterResponse(rt config.Route, guard *reflectionGuard, idle time.Duration) func(*http.Response) error {
 	return func(res *http.Response) error {
 		if res.StatusCode >= 300 && res.StatusCode < 400 {
@@ -184,6 +184,9 @@ func filterResponse(rt config.Route, guard *reflectionGuard, idle time.Duration)
 			switch v := res.Header.Values(name); len(v) {
 			case 0:
 			case 1:
+				if guard.reflected([]byte(v[0])) {
+					return &upstreamError{failReflection}
+				}
 				h.Set(name, v[0])
 			default:
 				return &upstreamError{failRespHeader}

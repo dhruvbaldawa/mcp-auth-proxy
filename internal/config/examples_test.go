@@ -1,14 +1,18 @@
 // ABOUTME: Parses every config under examples/config and pins the policy facts
-// ABOUTME: the README promises for each provider (tool locks, deny lists, headers).
+// ABOUTME: the README promises for each provider, and the hardening in examples/compose.yaml.
 
 package config
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // examplesDir holds the shipped example configs, relative to this package.
@@ -111,6 +115,83 @@ func TestExampleConfigsPolicy(t *testing.T) {
 		})
 	}
 }
+
+// TestExampleComposeHardening pins the hardening examples/compose.yaml gives
+// the proxy (the README's container guidance), and checks that every
+// `docker exec -i <name>` and `docker cp - <name>:` in the README and the
+// example configs names the container_name compose sets.
+func TestExampleComposeHardening(t *testing.T) {
+	var compose struct {
+		Services map[string]struct {
+			ContainerName string   `yaml:"container_name"`
+			ReadOnly      bool     `yaml:"read_only"`
+			CapDrop       []string `yaml:"cap_drop"`
+			SecurityOpt   []string `yaml:"security_opt"`
+			User          string   `yaml:"user"`
+			Ports         []any    `yaml:"ports"`
+			Networks      []string `yaml:"networks"`
+			Volumes       []string `yaml:"volumes"`
+		} `yaml:"services"`
+		Networks map[string]struct {
+			Internal bool `yaml:"internal"`
+		} `yaml:"networks"`
+	}
+	if err := yaml.Unmarshal(readExample(t, "../compose.yaml"), &compose); err != nil {
+		t.Fatal(err)
+	}
+	svc, ok := compose.Services["mcp-auth-proxy"]
+	if !ok || len(compose.Services) != 1 {
+		t.Fatalf("services = %v, want only mcp-auth-proxy", slices.Collect(maps.Keys(compose.Services)))
+	}
+	switch {
+	case !svc.ReadOnly:
+		t.Error("read_only is not true")
+	case !slices.Equal(svc.CapDrop, []string{"ALL"}):
+		t.Errorf("cap_drop = %v, want [ALL]", svc.CapDrop)
+	case !slices.Contains(svc.SecurityOpt, "no-new-privileges:true"):
+		t.Errorf("security_opt = %v, want no-new-privileges:true", svc.SecurityOpt)
+	case svc.User != "65532:65532":
+		t.Errorf("user = %q, want 65532:65532", svc.User)
+	case len(svc.Ports) != 0:
+		t.Errorf("ports = %v, want none published", svc.Ports)
+	case !slices.Equal(svc.Networks, []string{"mcp", "egress"}):
+		t.Errorf("networks = %v, want [mcp egress]", svc.Networks)
+	case !compose.Networks["mcp"].Internal || compose.Networks["egress"].Internal:
+		t.Errorf("networks = %+v, want mcp internal and egress not", compose.Networks)
+	case !slices.Contains(svc.Volumes, "state:/var/lib/mcp-auth-proxy"):
+		t.Errorf("volumes = %v, want the state volume at /var/lib/mcp-auth-proxy", svc.Volumes)
+	case !slices.ContainsFunc(svc.Volumes, func(v string) bool { return strings.HasSuffix(v, ":/run/secrets:ro") }):
+		t.Errorf("volumes = %v, want the secrets mounted read-only at /run/secrets", svc.Volumes)
+	case svc.ContainerName != "mcp-auth-proxy":
+		t.Errorf("container_name = %q, want mcp-auth-proxy", svc.ContainerName)
+	}
+
+	docs := []string{"../../README.md"}
+	configs, err := filepath.Glob(filepath.Join(examplesDir, "*.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, path := range append(docs, configs...) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range dockerTarget.FindAllStringSubmatch(string(data), -1) {
+			found++
+			if m[1] != svc.ContainerName {
+				t.Errorf("%s: %q names container %q, compose sets %q", path, m[0], m[1], svc.ContainerName)
+			}
+		}
+	}
+	if found < 3 { // the README's docker cp and the parallel and context7 set-key comments
+		t.Fatalf("found %d docker exec/cp commands, want at least 3", found)
+	}
+}
+
+// dockerTarget matches the container a `docker exec -i` or `docker cp -`
+// command addresses.
+var dockerTarget = regexp.MustCompile(`docker (?:exec -i|cp -) ([A-Za-z0-9_.-]+)`)
 
 // readExample returns the bytes of one example config.
 func readExample(t *testing.T, name string) []byte {

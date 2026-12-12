@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/credential"
+	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/obs"
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/testutil"
 )
 
@@ -824,7 +825,11 @@ func TestConcurrencyCap(t *testing.T) {
 	})
 	t.Cleanup(unblock) // registered after the upstream's Close, so it runs first
 	cfg := staticConfig(up.url(), "")
-	hn := newHarness(t, cfg, static(cfg), func(d *Deps) { d.MaxConcurrent = 1 })
+	ended := make(chan struct{}, 4)
+	hn := newHarness(t, cfg, static(cfg), func(d *Deps) {
+		d.MaxConcurrent = 1
+		d.Observer = endSignal{ended: ended}
+	})
 	done := make(chan int)
 	go func() {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, hn.srv.URL+"/mcp", strings.NewReader(listTools))
@@ -848,9 +853,25 @@ func TestConcurrencyCap(t *testing.T) {
 	if code := <-done; code != http.StatusOK {
 		t.Fatalf("in-flight request = %d", code)
 	}
+	// The caller can read the whole response before limit's deferred release
+	// runs. The end is reported only after limit has returned, so waiting for
+	// it makes the release ordered before the next request.
+	<-ended
 	if res, _ := hn.post(nil); res.StatusCode != http.StatusOK {
 		t.Fatal("the slot was not released")
 	}
+}
+
+// endSignal is an Observer that signals every routed request's end on ended.
+// logRequests reports the end after every inner middleware, including the
+// concurrency cap, has returned.
+type endSignal struct {
+	obs.Nop
+	ended chan struct{}
+}
+
+func (e endSignal) RequestEnd(context.Context, obs.Request, string, int, time.Duration) {
+	e.ended <- struct{}{}
 }
 
 func TestRequestLogAndObserver(t *testing.T) {

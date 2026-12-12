@@ -12,6 +12,9 @@ name: mcp-auth-proxy
 services:
   mcp-auth-proxy:
     image: ghcr.io/dhruvbaldawa/mcp-auth-proxy:v0.1.0
+    # A fixed name, so `docker exec -i mcp-auth-proxy ...` and `docker cp`
+    # in the README and examples/config work as written.
+    container_name: mcp-auth-proxy
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

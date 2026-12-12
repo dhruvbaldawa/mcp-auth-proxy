@@ -30,7 +30,10 @@ RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build \
       ./cmd/mcp-auth-proxy
 
 # The state directory must exist and belong to nonroot (65532) so a fresh
-# named volume mounted there inherits that ownership.
+# named volume mounted there inherits that ownership. There is deliberately no
+# VOLUME: without a state mount, a read-only container fails on its first
+# write instead of keeping rotated tokens in an anonymous volume that is lost
+# when the container is recreated.
 RUN mkdir -p /out/var/lib/mcp-auth-proxy
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
@@ -40,7 +43,6 @@ COPY --from=build --chown=65532:65532 --chmod=0700 /out/var/lib/mcp-auth-proxy /
 
 USER 65532:65532
 EXPOSE 8080
-VOLUME ["/var/lib/mcp-auth-proxy"]
 
 ENTRYPOINT ["/mcp-auth-proxy"]
 CMD ["serve", "--config", "/etc/mcp-auth-proxy/config.yaml"]

@@ -12,7 +12,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The full CI (the Check plus the image build and smoke test) on the tagged commit.
+  check:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  # Publish only commits that are on main.
+  on-main:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Tagged commit is on main
+        run: |
+          commit=$(git rev-parse "$GITHUB_SHA^{commit}")
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo "tagged commit $commit is not on main" >&2
+            exit 1
+          fi
+
   image:
+    needs: [check, on-main]
     runs-on: ubuntu-latest
     permissions:
       contents: read

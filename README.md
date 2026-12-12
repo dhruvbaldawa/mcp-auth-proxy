@@ -210,8 +210,12 @@ registered client is bound to it.
 If the authorization server grants different scopes than `credential.scopes`,
 `consent` prints the granted list, exits 1 and writes nothing; fix the config
 and run it again. If registration issues a client secret, `consent` refuses
-to write state (state can't hold one); rerun with `--force`, which prints the
-envelope and secret to stdout, and store the secret in `client_secret_file`.
+to write state (state can't hold one). `--force` can't be combined with
+`--recipient`, so register once with `--register --force` and no
+`--recipient`: it prints the client id and secret to stdout. Store the secret
+in `client_secret_file`, set `client_id` and `callback_port`, discard the
+printed envelope, and run consent again without `--register` and `--force`
+but with `--recipient`. That run reads the secret and writes sealed state.
 
 ### Static keys
 
@@ -261,10 +265,12 @@ example, seal it with [Clevis](https://github.com/latchset/clevis) to a Tang
 server, so the host can unlock it only while it can reach Tang:
 
 ```sh
-# Once, on the host. The plaintext lives only in tmpfs.
+# Once, on the host. The plaintext lives only in tmpfs, owned by the
+# container's UID (65532) so the first start can read it.
 umask 077
-install -d -m 0700 /run/mcp-auth-proxy
+install -d -m 0700 -o 65532 -g 65532 /run/mcp-auth-proxy
 age-keygen -o /run/mcp-auth-proxy/age.key
+chown 65532:65532 /run/mcp-auth-proxy/age.key
 clevis encrypt tang '{"url":"https://tang.example.net"}' \
   < /run/mcp-auth-proxy/age.key > /etc/mcp-auth-proxy/age.key.jwe
 
@@ -294,7 +300,7 @@ R=$(docker compose run --rm -T mcp-auth-proxy recipient --config /etc/mcp-auth-p
 #    the proxy then fails with "permission denied". A tar stream sets the owner.
 docker compose create
 tar -C ./state --owner=65532 --group=65532 --mode=0600 -cf - todoist.age \
-  | docker cp - mcp-auth-proxy-mcp-auth-proxy-1:/var/lib/mcp-auth-proxy/
+  | docker cp - mcp-auth-proxy:/var/lib/mcp-auth-proxy/
 docker compose up -d
 
 # Static keys: set-key inside the container, key on stdin, then restart.
@@ -307,7 +313,7 @@ docker compose stop mcp-auth-proxy
 docker compose start mcp-auth-proxy
 ```
 
-The container name above is Compose's default for the example project; with
+`mcp-auth-proxy` is the `container_name` set in the example compose file. With
 a bind-mounted state directory, use `install -o 65532 -g 65532 -m 0600` on the
 host instead of `docker cp`. `printf` keeps the key off argv in shells where
 it is a builtin (bash, zsh).
@@ -423,9 +429,9 @@ backup reveals nothing without the identity.
 - **A stolen inbound token.** It grants that provider's routes, within their
   policy, to anyone who can reach the proxy; hence the internal network.
 - **A malicious upstream.** The reflection guard checks the raw and
-  JSON-escaped forms of the credential in response bodies. A credential
-  written with arbitrary `\uXXXX` escapes, or in a relayed `Mcp-Session-Id`
-  or `MCP-Protocol-Version` header, is not caught.
+  JSON-escaped forms of the credential in response bodies and in the relayed
+  `Mcp-Session-Id` and `MCP-Protocol-Version` headers. A credential written
+  with arbitrary `\uXXXX` escapes is not caught.
 - **A crash between a rotation and its fsync**, which loses the new grant.
 
 **Non-goals:** policy on tool arguments; JSON-RPC batches; `resources/*` and

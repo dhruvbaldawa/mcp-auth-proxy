@@ -9,7 +9,7 @@ are pinned by digest in the `Dockerfile`, and Dependabot proposes digest bumps.
 | Binary | `/mcp-auth-proxy` (the entrypoint; not on `PATH`) |
 | Default command | `serve --config /etc/mcp-auth-proxy/config.yaml` |
 | User | `65532:65532` (nonroot) |
-| State volume | `/var/lib/mcp-auth-proxy`, owned by 65532, mode 0700 |
+| State directory | `/var/lib/mcp-auth-proxy`, owned by 65532, mode 0700; mount a volume there (the image declares no `VOLUME`) |
 | Port | `8080` (the default `listen`) |
 
 ## Running it
@@ -30,6 +30,12 @@ docker run -d --name mcp-auth-proxy \
   readable by UID 65532.
 - A new named volume inherits the image's ownership of
   `/var/lib/mcp-auth-proxy`. A bind mount must be owned by 65532 on the host.
+- The image declares no `VOLUME`, so a forgotten state mount is not replaced
+  by an anonymous volume that would lose rotated tokens. With `--read-only`,
+  the first state write then fails instead.
+- `scripts/smoke-image.sh <image>` checks a local build: the hardened run,
+  UID 65532, `/healthz`, `set-key` into the volume and the missing-mount
+  failure. CI runs it on every push.
 - Run other subcommands through the same binary, such as
   `docker exec -i mcp-auth-proxy /mcp-auth-proxy set-key ...`.
 - Distroless has no `curl`, so the image has no `HEALTHCHECK`. Probe

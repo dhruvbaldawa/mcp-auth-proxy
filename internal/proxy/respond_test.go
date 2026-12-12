@@ -355,6 +355,25 @@ func TestReflectedCredentialNeverReachesCaller(t *testing.T) {
 			}
 		})
 	}
+	// The relayed response headers are scanned too; a clean value still passes.
+	for _, name := range []string{"Mcp-Session-Id", "Mcp-Protocol-Version"} {
+		t.Run("header "+name, func(t *testing.T) {
+			up := newUpstream(t, func(n int, w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(name, "s-"+fakeStatic)
+				ok(n, w, r)
+			})
+			res, got := denyDelete(t, up, nil).post(nil)
+			wantFailure(t, res, got, http.StatusBadGateway, failReflection)
+
+			clean := newUpstream(t, func(n int, w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(name, "session-1")
+				ok(n, w, r)
+			})
+			if res, _ := denyDelete(t, clean, nil).post(nil); res.StatusCode != http.StatusOK || res.Header.Get(name) != "session-1" {
+				t.Fatalf("clean %s: status %d, header %q", name, res.StatusCode, res.Header.Get(name))
+			}
+		})
+	}
 }
 
 // TestReflectionGuardFollowsRotation: after a forced refresh mints a new

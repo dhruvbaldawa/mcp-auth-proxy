@@ -148,7 +148,9 @@ Every POST is parsed strictly and checked against the route's policy
 A denied request is answered locally with a JSON-RPC error and never reaches
 the provider. Logs are JSON lines on stdout, one per request, with
 `provider`, `route`, `method`, `tool` and `decision` (`forwarded`, `denied`,
-`bad_message`, `header_mismatch`, ...). One signal
+`bad_message`, `header_mismatch`, and the `upstream_*` 502s; the README's
+"Errors, logs and limits" lists every value and the size and idle limits).
+One signal
 drains in-flight requests for up to 8 seconds; a second signal kills the
 process.
 
