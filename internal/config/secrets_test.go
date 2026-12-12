@@ -1,5 +1,5 @@
-// ABOUTME: Tests for LoadSecrets via a fake reader: trimming, optional client
-// ABOUTME: secret, missing/empty/control-char failures, and redaction of Secrets.
+// ABOUTME: Tests for LoadSecrets via a fake reader: the PQ identity, per-provider
+// ABOUTME: trimming, distinct inbound tokens, failures, and redaction of Secrets.
 
 package config
 
@@ -10,13 +10,16 @@ import (
 	"strings"
 	"testing"
 
+	"filippo.io/age"
+
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/testutil"
 )
 
 const (
 	fakeInbound      = "fake-inbound-token-7c1e"
+	fakeInbound2     = "fake-inbound-token-2b4d"
+	fakeInbound3     = "fake-inbound-token-93aa"
 	fakeClientSecret = "fake-client-secret-42ab"
-	fakeRefresh      = "fake-refresh-token-1d9f"
 	fakeStatic       = "fake-static-api-key-88e0"
 )
 
@@ -31,74 +34,133 @@ func fakeFS(files map[string]string) func(string) ([]byte, error) {
 	}
 }
 
-func newHygiene(t *testing.T) *testutil.Hygiene {
+// identityFile returns a fresh hybrid identity and its file content in
+// age-keygen's format (comment lines, then the key).
+func identityFile(t *testing.T) (*age.HybridIdentity, string) {
+	t.Helper()
+	id, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id, "# created: 2026-12-12\n# public key: " + id.Recipient().String() + "\n" + id.String() + "\n"
+}
+
+func newHygiene(t *testing.T, extra ...string) *testutil.Hygiene {
 	h := testutil.NewHygiene(t)
-	h.Register(fakeInbound, fakeClientSecret, fakeRefresh, fakeStatic)
+	h.Register(fakeInbound, fakeInbound2, fakeInbound3, fakeClientSecret, fakeStatic)
+	h.Register(extra...)
 	return h
 }
 
-func TestLoadSecretsOAuth2TrimsValues(t *testing.T) {
-	h := newHygiene(t)
-	cfg := mustParse(t, gmailExample)
-	s, err := LoadSecrets(cfg, fakeFS(map[string]string{
-		"/run/secrets/inbound_token": "  " + fakeInbound + "\n",
-		"/run/secrets/client_secret": "\t" + fakeClientSecret + "\r\n",
-		"/run/secrets/refresh_token": "\n" + fakeRefresh + "\n\n",
-	}))
+// multiFiles returns the secret files multiExample references.
+func multiFiles(identity string) map[string]string {
+	return map[string]string{
+		"/run/secrets/age.key":              identity,
+		"/run/secrets/google_inbound":       "  " + fakeInbound + "\n",
+		"/run/secrets/google_client_secret": "\t" + fakeClientSecret + "\r\n",
+		"/run/secrets/todoist_inbound":      fakeInbound2,
+		"/run/secrets/readwise_inbound":     fakeInbound3 + "\n",
+	}
+}
+
+func TestLoadSecretsMultiProvider(t *testing.T) {
+	id, idFile := identityFile(t)
+	h := newHygiene(t, id.String())
+	s, err := LoadSecrets(mustParse(t, multiExample), fakeFS(multiFiles(idFile)))
 	if err != nil {
 		t.Fatalf("LoadSecrets: %v", err)
 	}
-	if s.InboundToken != fakeInbound || s.ClientSecret != fakeClientSecret || s.RefreshTokenFile != fakeRefresh || s.StaticValue != "" {
-		t.Fatal("LoadSecrets returned untrimmed or misplaced values")
+	if s.Identity == nil || s.Identity.Recipient().String() != id.Recipient().String() {
+		t.Fatal("identity not loaded")
 	}
-	// Accidental printing or logging of Secrets is redacted.
-	h.Capture(fmt.Sprintf("%v %+v %#v %s", s, s, s, s))
-	h.Logger().Info("loaded", "secrets", s)
+	g, td, rw := s.Providers["google"], s.Providers["todoist"], s.Providers["readwise"]
+	if g.InboundToken != fakeInbound || g.ClientSecret != fakeClientSecret || g.StaticValue != "" {
+		t.Fatal("google secrets untrimmed or misplaced")
+	}
+	if td.InboundToken != fakeInbound2 || td.ClientSecret != "" || rw.InboundToken != fakeInbound3 || rw.ClientSecret != "" {
+		t.Fatal("public clients' secrets wrong")
+	}
+	// Accidental printing or logging of Secrets is redacted, identity included.
+	h.Capture(fmt.Sprintf("%v %+v %#v %s %v %#v", s, s, s, s, g, g))
+	h.Logger().Info("loaded", "secrets", s, "google", g)
 	if !strings.Contains(h.Output(), "REDACTED") {
 		t.Fatal("expected redacted output")
 	}
 }
 
-func TestLoadSecretsPublicClientSkipsClientSecret(t *testing.T) {
+func TestLoadSecretsSeedIsNotRead(t *testing.T) {
 	newHygiene(t)
-	cfg := mustParse(t, strings.Replace(readwiseExample, "rotation:\n  age_recipients: [\"RECIPIENT\"]              # public key only\n  state_file: /var/lib/mcp-auth-proxy/readwise.refresh.age\n", "", 1))
-	s, err := LoadSecrets(cfg, fakeFS(map[string]string{
-		"/run/secrets/inbound_token": fakeInbound,
-		"/run/secrets/refresh_token": "{\n  \"v\": 1\n}\n",
-	}))
-	if err != nil {
+	_, idFile := identityFile(t)
+	files := multiFiles(idFile)
+	var read []string
+	readFile := func(p string) ([]byte, error) {
+		read = append(read, p)
+		return fakeFS(files)(p)
+	}
+	if _, err := LoadSecrets(mustParse(t, multiExample), readFile); err != nil {
 		t.Fatalf("LoadSecrets: %v", err)
 	}
-	if s.ClientSecret != "" {
-		t.Fatal("public client should have no client secret")
-	}
-	if s.RefreshTokenFile != "{\n  \"v\": 1\n}" {
-		t.Fatalf("refresh token file should keep inner newlines (envelope JSON), got %q", s.RefreshTokenFile)
+	for _, p := range read {
+		if p == "/run/secrets/google_seed" {
+			t.Fatal("LoadSecrets read the refresh_token_file seed; it is read only when the state file is absent")
+		}
 	}
 }
 
 func TestLoadSecretsStatic(t *testing.T) {
 	newHygiene(t)
-	cfg := mustParse(t, staticBase)
-	s, err := LoadSecrets(cfg, fakeFS(map[string]string{
+	s, err := LoadSecrets(mustParse(t, staticBase), fakeFS(map[string]string{
 		"/run/secrets/in":  fakeInbound,
 		"/run/secrets/key": fakeStatic + "\n",
 	}))
 	if err != nil {
 		t.Fatalf("LoadSecrets: %v", err)
 	}
-	if s.StaticValue != fakeStatic || s.InboundToken != fakeInbound || s.RefreshTokenFile != "" {
+	if s.Identity != nil || s.Providers["t"].StaticValue != fakeStatic || s.Providers["t"].InboundToken != fakeInbound {
 		t.Fatal("static secrets not loaded as expected")
 	}
 }
 
-func TestLoadSecretsFailures(t *testing.T) {
-	cfg := mustParse(t, gmailExample)
-	good := map[string]string{
-		"/run/secrets/inbound_token": fakeInbound,
-		"/run/secrets/client_secret": fakeClientSecret,
-		"/run/secrets/refresh_token": fakeRefresh,
+func TestLoadIdentityRejections(t *testing.T) {
+	legacy, err := age.GenerateX25519Identity() //nolint:staticcheck // SA1019: a legacy key is needed to test its rejection.
+	if err != nil {
+		t.Fatal(err)
 	}
+	pq, pqFile := identityFile(t)
+	pq2, _ := identityFile(t)
+	// A malformed key whose text must not be echoed.
+	garbage := "AGE-SECRET-KEY-PQ-1NOTAVALIDKEYxyz0123456789"
+	cases := []struct {
+		name, content, mention string
+		want                   error
+	}{
+		{"legacy X25519", legacy.String() + "\n", "post-quantum", ErrLegacyIdentity},
+		{"garbage", garbage + "\n", "not a valid age identity file", ErrInvalid},
+		{"empty", "# only a comment\n", "not a valid age identity file", ErrInvalid},
+		{"two identities", pqFile + pq2.String() + "\n", "exactly one identity", ErrInvalid},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHygiene(t, legacy.String(), pq.String(), pq2.String(), garbage)
+			_, err := LoadIdentity("/k", fakeFS(map[string]string{"/k": tc.content}))
+			if !errors.Is(err, tc.want) || !strings.Contains(err.Error(), tc.mention) {
+				t.Fatalf("LoadIdentity error = %v, want %v mentioning %q", err, tc.want, tc.mention)
+			}
+			h.Capture(err.Error())
+		})
+	}
+	t.Run("missing", func(t *testing.T) {
+		_, err := LoadIdentity("/k", fakeFS(nil))
+		if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "age_identity_file") {
+			t.Fatalf("LoadIdentity error = %v", err)
+		}
+	})
+}
+
+func TestLoadSecretsFailures(t *testing.T) {
+	cfg := mustParse(t, multiExample)
+	_, idFile := identityFile(t)
+	good := multiFiles(idFile)
 	with := func(path, content string, drop bool) map[string]string {
 		m := map[string]string{}
 		for k, v := range good {
@@ -117,14 +179,14 @@ func TestLoadSecretsFailures(t *testing.T) {
 		mention string
 		notExst bool
 	}{
-		{"missing inbound", with("/run/secrets/inbound_token", "", true), "inbound_token_file", true},
-		{"missing client secret", with("/run/secrets/client_secret", "", true), "client_secret_file", true},
-		{"missing refresh token", with("/run/secrets/refresh_token", "", true), "refresh_token_file", true},
-		{"empty inbound", with("/run/secrets/inbound_token", "", false), "inbound_token_file /run/secrets/inbound_token: file is empty", false},
-		{"whitespace-only refresh", with("/run/secrets/refresh_token", " \n\t\n", false), "refresh_token_file /run/secrets/refresh_token: file is empty", false},
-		{"inbound with inner newline", with("/run/secrets/inbound_token", fakeInbound+"\n"+fakeInbound, false), "single line", false},
-		{"client secret with control char", with("/run/secrets/client_secret", fakeClientSecret+"\x00", false), "single line", false},
-		{"inbound invalid utf8", with("/run/secrets/inbound_token", fakeInbound+"\xff", false), "UTF-8", false},
+		{"missing identity", with("/run/secrets/age.key", "", true), "age_identity_file", true},
+		{"missing inbound", with("/run/secrets/todoist_inbound", "", true), "providers.todoist.inbound_token_file", true},
+		{"missing client secret", with("/run/secrets/google_client_secret", "", true), "providers.google.credential.client_secret_file", true},
+		{"empty inbound", with("/run/secrets/google_inbound", "", false), "inbound_token_file /run/secrets/google_inbound: file is empty", false},
+		{"inbound with inner newline", with("/run/secrets/google_inbound", fakeInbound+"\n"+fakeInbound, false), "single line", false},
+		{"client secret with control char", with("/run/secrets/google_client_secret", fakeClientSecret+"\x00", false), "single line", false},
+		{"inbound invalid utf8", with("/run/secrets/google_inbound", fakeInbound+"\xff", false), "UTF-8", false},
+		{"same inbound token in two providers", with("/run/secrets/readwise_inbound", fakeInbound2, false), "providers todoist and readwise have the same inbound token", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

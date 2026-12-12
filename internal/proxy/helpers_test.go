@@ -23,6 +23,7 @@ import (
 // Obviously fake secrets, registered with the hygiene harness by newHarness.
 const (
 	fakeInbound      = "fake-inbound-token-0001"
+	fakeInbound2     = "fake-inbound-token-0002"
 	fakeStatic       = "fake-static-upstream-key-0001"
 	fakeRefresh      = "fake-refresh-token-0001"
 	fakeClientSecret = "fake-client-secret-0001"
@@ -158,16 +159,16 @@ func (r *recorder) snapshot() []obsEvent {
 	return append([]obsEvent(nil), r.events...)
 }
 
-// staticConfig is a config with one route /mcp to up and a static credential
+// staticConfig is a provider with one route /mcp to up and a static credential
 // sent as header (Authorization when empty).
-func staticConfig(up, header string) config.Config {
+func staticConfig(up, header string) config.Provider {
 	format := config.DefaultStaticFormat
 	if header == "" {
 		header = config.DefaultStaticHeader
 	} else {
 		format = config.ValuePlaceholder
 	}
-	return config.Config{
+	return config.Provider{
 		Name: "test",
 		Credential: config.Credential{Type: config.CredentialStatic,
 			Static: &config.Static{Header: header, Format: format}},
@@ -175,9 +176,9 @@ func staticConfig(up, header string) config.Config {
 	}
 }
 
-// oauthConfig is a config with one route /mcp to up and an oauth2 credential.
-func oauthConfig(up, tokenURL string) config.Config {
-	return config.Config{
+// oauthConfig is a provider with one route /mcp to up and an oauth2 credential.
+func oauthConfig(up, tokenURL string) config.Provider {
+	return config.Provider{
 		Name: "test",
 		Credential: config.Credential{Type: config.CredentialOAuth2Refresh,
 			OAuth2: &config.OAuth2{TokenURL: tokenURL, ClientID: "client-id-not-secret", AuthStyle: config.AuthStyleAuto}},
@@ -193,23 +194,32 @@ type harness struct {
 	obs *recorder
 }
 
-// newHarness registers the fake secrets, builds the proxy for cfg with the
-// source mk returns (given the capture, for its logs; edit adjusts Deps) and
-// serves it with proxy.NewServer's settings. Every log line, including the
-// server's error log, goes to the hygiene capture.
-func newHarness(t *testing.T, cfg config.Config, mk func(*testutil.Hygiene) credential.Source, edit func(*Deps)) *harness {
+// newHarness serves the single provider cfg, reached with fakeInbound, with
+// the source mk returns (given the capture, for its logs; edit adjusts Deps).
+func newHarness(t *testing.T, cfg config.Provider, mk func(*testutil.Hygiene) credential.Source, edit func(*Deps)) *harness {
+	t.Helper()
+	return serveProviders(t, edit, func(hy *testutil.Hygiene) []Provider {
+		return []Provider{{Config: cfg, InboundToken: fakeInbound, Credential: mk(hy)}}
+	})
+}
+
+// serveProviders registers the fake secrets, builds the proxy for the
+// providers mk returns (given the capture) and serves it with
+// proxy.NewServer's settings. Every log line, including the server's error
+// log, goes to the hygiene capture.
+func serveProviders(t *testing.T, edit func(*Deps), mk func(*testutil.Hygiene) []Provider) *harness {
 	t.Helper()
 	hy := testutil.NewHygiene(t)
-	hy.Register(fakeInbound, fakeStatic, fakeRefresh, fakeClientSecret, fakePanicValue)
+	hy.Register(fakeInbound, fakeInbound2, fakeStatic, fakeRefresh, fakeClientSecret, fakePanicValue)
 	for i := 1; i <= 5; i++ {
 		hy.Register(accessToken(i))
 	}
 	rec := &recorder{}
-	d := Deps{Credential: mk(hy), Observer: rec, Logger: hy.Logger()}
+	d := Deps{Observer: rec, Logger: hy.Logger()}
 	if edit != nil {
 		edit(&d)
 	}
-	handler, err := New(cfg, fakeInbound, d)
+	handler, err := New(mk(hy), d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +233,7 @@ func newHarness(t *testing.T, cfg config.Config, mk func(*testutil.Hygiene) cred
 }
 
 // static returns a source builder for the static fake secret in cfg's format.
-func static(cfg config.Config) func(*testutil.Hygiene) credential.Source {
+func static(cfg config.Provider) func(*testutil.Hygiene) credential.Source {
 	return func(*testutil.Hygiene) credential.Source {
 		return credential.NewStatic(*cfg.Credential.Static, fakeStatic)
 	}

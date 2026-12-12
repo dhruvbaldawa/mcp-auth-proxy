@@ -89,8 +89,8 @@ func Encode(e Envelope) ([]byte, error) {
 	if err := validate(e); err != nil {
 		return nil, err
 	}
-	// The envelope exists to carry the token; rotation seals these bytes with
-	// age before they touch disk, and consent prints them for sops.
+	// The envelope exists to carry the token; rotation and consent seal these
+	// bytes with age before they touch disk; consent --force prints them.
 	return json.Marshal(e) //nolint:gosec // G117: serializing the token is this function's purpose.
 }
 
@@ -211,16 +211,16 @@ func ParseRefreshTokenFile(data []byte) (RefreshToken, error) {
 	return RefreshToken{Token: string(data)}, nil
 }
 
-// CheckBinding reports whether e belongs to cfg: instance equals cfg.Name,
-// and token_url, client_id, scopes (as sets) and, when configured, issuer
-// equal the oauth2 credential's. Errors name the field, not the values.
-func CheckBinding(e Envelope, cfg config.Config) error {
-	o := cfg.Credential.OAuth2
-	if cfg.Credential.Type != config.CredentialOAuth2Refresh || o == nil {
+// CheckBinding reports whether e belongs to provider p: instance equals
+// p.Name, and token_url, client_id, scopes (as sets) and, when configured,
+// issuer equal the oauth2 credential's. Errors name the field, not the values.
+func CheckBinding(e Envelope, p config.Provider) error {
+	o := p.Credential.OAuth2
+	if p.Credential.Type != config.CredentialOAuth2Refresh || o == nil {
 		return fmt.Errorf("%w: credential type is not oauth2_refresh", ErrBindingMismatch)
 	}
 	switch {
-	case e.Instance != cfg.Name:
+	case e.Instance != p.Name:
 		return fmt.Errorf("%w: instance", ErrBindingMismatch)
 	case e.TokenURL != o.TokenURL:
 		return fmt.Errorf("%w: token_url", ErrBindingMismatch)

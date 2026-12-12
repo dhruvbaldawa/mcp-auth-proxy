@@ -1,5 +1,5 @@
 // ABOUTME: The proxy's small inbound middlewares: panic recovery, the request
-// ABOUTME: log line, concurrency cap, bearer auth, method, header and body gates.
+// ABOUTME: log line, concurrency cap, bearer auth, provider check, method, header and body gates.
 
 package proxy
 
@@ -117,10 +117,12 @@ func limit(n int) func(http.Handler) http.Handler {
 	}
 }
 
-// requireBearer admits a request carrying exactly one Authorization header
-// whose Bearer token's SHA-256 digest equals want, compared in constant time
-// (S12). Missing, malformed, wrong or repeated Authorization gets 401.
-func requireBearer(want [sha256.Size]byte) func(http.Handler) http.Handler {
+// authenticate admits a request carrying exactly one Authorization header
+// whose Bearer token's SHA-256 digest equals one provider's, and records that
+// provider for requireProvider. Every digest is compared in constant time,
+// with no early exit (S12). Missing, malformed, unknown or repeated
+// Authorization gets 401.
+func authenticate(tokens map[[sha256.Size]byte]string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			vals := r.Header.Values("Authorization")
@@ -130,13 +132,33 @@ func requireBearer(want [sha256.Size]byte) func(http.Handler) http.Handler {
 			}
 			scheme, token, ok := strings.Cut(vals[0], " ")
 			got := sha256.Sum256([]byte(token))
-			if !ok || !strings.EqualFold(scheme, "Bearer") || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+			provider := ""
+			for want, name := range tokens {
+				if subtle.ConstantTimeCompare(got[:], want[:]) == 1 {
+					provider = name
+				}
+			}
+			if !ok || !strings.EqualFold(scheme, "Bearer") || provider == "" {
 				failUnauthorized.write(w, r)
 				return
 			}
+			recordFrom(r.Context()).provider = provider
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// requireProvider lets a request through only when the inbound token it
+// presented belongs to provider name, the owner of the route (S10); another
+// provider's token gets 401.
+func requireProvider(name string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if recordFrom(r.Context()).provider != name {
+			failUnauthorized.write(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // gateMethod forwards POST and DELETE, GET only when the route allows the

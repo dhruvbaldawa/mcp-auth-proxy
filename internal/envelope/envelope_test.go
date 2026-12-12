@@ -17,26 +17,28 @@ import (
 const fakeToken = "1//fake-refresh-token-abc123"
 
 const cfgYAML = `
-name: gmail-read
-inbound_token_file: /run/secrets/in
-credential:
-  type: oauth2_refresh
-  token_url: https://oauth2.googleapis.com/token
-  client_id: cid.apps.googleusercontent.com
-  refresh_token_file: /run/secrets/rt
-  scopes: [https://www.googleapis.com/auth/gmail.readonly, https://www.googleapis.com/auth/calendar.events.readonly]
-routes:
-  - prefix: /gmail
-    upstream: https://gmailmcp.googleapis.com/mcp/v1
+age_identity_file: /run/secrets/age.key
+providers:
+  - name: gmail-read
+    inbound_token_file: /run/secrets/in
+    credential:
+      type: oauth2_refresh
+      token_url: https://oauth2.googleapis.com/token
+      client_id: cid.apps.googleusercontent.com
+      scopes: [https://www.googleapis.com/auth/gmail.readonly, https://www.googleapis.com/auth/calendar.events.readonly]
+    routes:
+      - prefix: /gmail
+        upstream: https://gmailmcp.googleapis.com/mcp/v1
 `
 
-func parseCfg(t *testing.T, yml string) config.Config {
+// parseCfg parses yml and returns its first provider.
+func parseCfg(t *testing.T, yml string) config.Provider {
 	t.Helper()
 	cfg, err := config.Parse([]byte(yml))
 	if err != nil {
 		t.Fatalf("config.Parse: %v", err)
 	}
-	return cfg
+	return cfg.Providers[0]
 }
 
 func validEnvelope() Envelope {
@@ -259,14 +261,14 @@ func TestCheckBinding(t *testing.T) {
 		t.Fatalf("reordered/duplicated scopes: %v", err)
 	}
 
-	withIssuer := parseCfg(t, strings.Replace(cfgYAML, "  client_id:", "  issuer: https://accounts.google.com\n  client_id:", 1))
+	withIssuer := parseCfg(t, strings.Replace(cfgYAML, "      client_id:", "      issuer: https://accounts.google.com\n      client_id:", 1))
 	if err := CheckBinding(validEnvelope(), withIssuer); err != nil {
 		t.Fatalf("matching issuer: %v", err)
 	}
 
 	cases := []struct {
 		name  string
-		cfg   config.Config
+		cfg   config.Provider
 		mut   func(*Envelope)
 		field string
 	}{
@@ -278,10 +280,11 @@ func TestCheckBinding(t *testing.T) {
 		{"issuer differs", withIssuer, func(e *Envelope) { e.Issuer = "https://evil.example.com" }, "issuer"},
 		{"issuer missing", withIssuer, func(e *Envelope) { e.Issuer = "" }, "issuer"},
 		{"static config", parseCfg(t, `
-name: gmail-read
-inbound_token_file: /in
-credential: {type: static, value_file: /v}
-routes: [{prefix: /a, upstream: "https://a.example.com/mcp"}]
+providers:
+  - name: gmail-read
+    inbound_token_file: /in
+    credential: {type: static, value_file: /v}
+    routes: [{prefix: /a, upstream: "https://a.example.com/mcp"}]
 `), func(*Envelope) {}, "oauth2_refresh"},
 	}
 	for _, tc := range cases {

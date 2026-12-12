@@ -1,5 +1,5 @@
 // ABOUTME: The consent flow's I/O: discovery fetches, dynamic client registration,
-// ABOUTME: the loopback callback server, the code exchange and the JSON output.
+// ABOUTME: the loopback callback server, the code exchange, and the result encoding.
 
 package consent
 
@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -55,20 +56,36 @@ type flow struct {
 	port   int // the listener's loopback port
 }
 
-// Run performs consent and returns the single JSON object to print on stdout:
-// the v1 envelope plus client_secret when there is one. Every S8 check that
-// can fail does so before the authorization code is redeemed.
-func Run(ctx context.Context, o Options, d Deps) ([]byte, error) {
+// Result is what consent obtained: the v1 envelope (seq 0, no rotated_at)
+// and the client secret, which is set when the operator supplied one or
+// dynamic registration issued one. String, GoString and LogValue redact both.
+type Result struct {
+	Envelope     envelope.Envelope
+	ClientSecret string
+}
+
+// String redacts the token and secret.
+func (r Result) String() string { return "consent.Result{" + r.Envelope.String() + "}" }
+
+// GoString is String, for %#v.
+func (r Result) GoString() string { return r.String() }
+
+// LogValue logs the envelope's binding fields only.
+func (r Result) LogValue() slog.Value { return r.Envelope.LogValue() }
+
+// Run performs consent and returns the result. Every S8 check that can fail
+// does so before the authorization code is redeemed.
+func Run(ctx context.Context, o Options, d Deps) (Result, error) {
 	if err := o.Validate(); err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	if d.Listener == nil || d.Stderr == nil {
-		return nil, errors.New("consent: Deps.Listener and Deps.Stderr are required")
+		return Result{}, errors.New("consent: Deps.Listener and Deps.Stderr are required")
 	}
 	defer func() { _ = d.Listener.Close() }()
 	addr, ok := d.Listener.Addr().(*net.TCPAddr)
 	if !ok {
-		return nil, fmt.Errorf("consent: Deps.Listener must be a TCP listener, got %s", d.Listener.Addr().Network())
+		return Result{}, fmt.Errorf("consent: Deps.Listener must be a TCP listener, got %s", d.Listener.Addr().Network())
 	}
 	if d.Rand == nil {
 		d.Rand = rand.Reader
@@ -99,23 +116,23 @@ type endpoints struct {
 }
 
 // run is Run after the inputs are settled.
-func (f *flow) run(ctx context.Context) ([]byte, error) {
+func (f *flow) run(ctx context.Context) (Result, error) {
 	allow := f.d.AllowInsecureLoopback
 	for _, e := range [][2]string{{"--resource", f.o.Resource}, {"--auth-url", f.o.AuthURL}, {"--token-url", f.o.TokenURL}} {
 		if e[1] != "" {
 			if err := CheckEndpoint(e[0], e[1], allow); err != nil {
-				return nil, err
+				return Result{}, err
 			}
 		}
 	}
 
 	prm, err := f.resourceMetadata(ctx)
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	ep, err := f.authServer(ctx, prm)
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 
 	scopes := f.o.Scopes
@@ -134,32 +151,32 @@ func (f *flow) run(ctx context.Context) ([]byte, error) {
 	if f.o.Register {
 		clientID, clientSecret, err = f.register(ctx, ep.registrationURL, redirectURI, scopes)
 		if err != nil {
-			return nil, err
+			return Result{}, err
 		}
 		f.say("Registered client %s", Sanitize(clientID))
 	}
 
 	pkce, err := NewPKCE(f.d.Rand)
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	state, err := NewState(f.d.Rand)
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	authURL, err := AuthURL(AuthRequest{
 		Endpoint: ep.authURL, ClientID: clientID, RedirectURI: redirectURI, Scopes: scopes,
 		State: state, Challenge: pkce.Challenge, Resource: resource, Extra: f.o.AuthParams,
 	})
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 
 	cb := Callback{State: state, Issuer: ep.issuer, IssRequired: ep.issRequired}
 	f.say("Open this URL in a browser to authorize, then return here:\n\n%s\n", authURL)
 	code, err := f.awaitCallback(ctx, cb)
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 
 	refresh, grantedScope, err := f.exchange(ctx, ep, tokenRequest{
@@ -167,7 +184,7 @@ func (f *flow) run(ctx context.Context) ([]byte, error) {
 		clientID: clientID, clientSecret: clientSecret, resource: resource,
 	})
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	granted := scopes
 	if g := strings.Fields(grantedScope); len(g) > 0 {
@@ -176,11 +193,14 @@ func (f *flow) run(ctx context.Context) ([]byte, error) {
 			f.say("Warning: the authorization server granted fewer scopes than requested; not granted: %s. The envelope records the granted scopes.", Sanitize(strings.Join(missing, " ")))
 		}
 	}
-	f.say("Authorization complete; the envelope is on stdout.")
-	return Output(envelope.Envelope{
-		Instance: f.o.Instance, Issuer: ep.issuer, TokenURL: ep.tokenURL,
-		ClientID: clientID, Scopes: granted, RefreshToken: refresh,
-	}, clientSecret)
+	f.say("Authorization complete.")
+	return Result{
+		Envelope: envelope.Envelope{
+			Instance: f.o.Instance, Issuer: ep.issuer, TokenURL: ep.tokenURL,
+			ClientID: clientID, Scopes: granted, RefreshToken: refresh,
+		},
+		ClientSecret: clientSecret,
+	}, nil
 }
 
 // missingScopes returns the requested scopes absent from granted, in request

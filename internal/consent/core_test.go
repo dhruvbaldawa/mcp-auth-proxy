@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -363,6 +364,19 @@ func TestOutput(t *testing.T) {
 				t.Errorf("public-client output is not a valid envelope: %v", err)
 			}
 		}
+	}
+}
+
+func TestResultRedacts(t *testing.T) {
+	h := testutil.NewHygiene(t)
+	const rt, cs = "fake-refresh-token-888", "fake-client-secret-999"
+	h.Register(rt, cs)
+	r := Result{Envelope: envelope.Envelope{Instance: "todoist", TokenURL: "https://todoist.com/oauth/access_token",
+		ClientID: "cid", RefreshToken: rt}, ClientSecret: cs}
+	h.Capture(fmt.Sprintf("%v %+v %#v %s", r, r, r, r))
+	h.Logger().Info("consent", "result", r)
+	if !strings.Contains(h.Output(), "todoist") {
+		t.Fatalf("redacted output lost the binding fields: %s", h.Output())
 	}
 }
 

@@ -1,16 +1,20 @@
-// ABOUTME: Encrypted rotation state: seals the v1 envelope to age post-quantum
-// ABOUTME: recipients, writes it atomically, and tracks rotated/persisted for /readyz.
+// ABOUTME: Proxy-owned encrypted token state: seals the v1 envelope to the age PQ
+// ABOUTME: recipient, writes it atomically, loads it at startup, tracks rotated/persisted.
 
-// Package rotation persists rotated refresh tokens. Seal turns a v1 envelope
-// into binary age ciphertext; WriteAtomic replaces the state file without ever
-// leaving a partial file behind; Handler joins them as the credential's
+// Package rotation owns each provider's encrypted refresh-token state. Seal
+// turns a v1 envelope into binary age ciphertext and Open reverses it;
+// WriteAtomic replaces the state file without ever leaving a partial file
+// behind; Load picks the token a provider starts from (state file, else the
+// optional seed); Handler joins Seal and WriteAtomic as the credential's
 // OnRotate hook and records the state /readyz reports.
 package rotation
 
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -30,13 +34,18 @@ const (
 	ClassWrite = "write"
 )
 
-// Handler errors, matched with errors.Is.
+// Errors, matched with errors.Is. None carries a token or ciphertext.
 var (
-	// ErrNotPersisted means rotation is in memory only (no recipients configured).
-	ErrNotPersisted = errors.New("rotation: no age recipients configured, rotated token kept in memory only")
-	ErrSeal         = errors.New("rotation: sealing the state failed")
-	ErrWrite        = errors.New("rotation: writing the state file failed")
+	ErrSeal  = errors.New("rotation: sealing the state failed")
+	ErrWrite = errors.New("rotation: writing the state file failed")
+	// ErrDecrypt means the state file is not age ciphertext the identity can open.
+	ErrDecrypt = errors.New("rotation: the age identity cannot decrypt the state file")
+	// ErrNoState means a provider has neither a state file nor a seed.
+	ErrNoState = errors.New("rotation: no state file and no refresh_token_file seed")
 )
+
+// maxStateSize caps the decrypted state; a v1 envelope is far smaller.
+const maxStateSize = 64 << 10
 
 // Seal encodes e as a v1 envelope and encrypts it to recipients as binary age.
 // It is pure apart from the randomness age draws from crypto/rand. Errors never
@@ -58,6 +67,65 @@ func Seal(recipients []age.Recipient, e envelope.Envelope) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// Open decrypts a state file's bytes with id and strictly decodes the v1
+// envelope inside. It is pure. Errors never contain the refresh token.
+func Open(id age.Identity, data []byte) (envelope.Envelope, error) {
+	r, err := age.Decrypt(bytes.NewReader(data), id)
+	if err != nil {
+		return envelope.Envelope{}, ErrDecrypt
+	}
+	// age authenticates each chunk as it is read, so a read error is a
+	// tampered or truncated file.
+	plain, err := io.ReadAll(io.LimitReader(r, maxStateSize+1))
+	if err != nil {
+		return envelope.Envelope{}, ErrDecrypt
+	}
+	if len(plain) > maxStateSize {
+		return envelope.Envelope{}, fmt.Errorf("%w: decrypted state larger than %d bytes", envelope.ErrMalformed, maxStateSize)
+	}
+	return envelope.Decode(plain)
+}
+
+// Load returns the refresh token oauth2 provider p starts from. The state
+// file wins when it exists: id must decrypt it and the envelope must be bound
+// to p. Only when it does not exist is the optional refresh_token_file seed
+// read (a raw token, or an envelope that must be bound to p). Any other
+// failure, including an unreadable state file, is an error, so a broken
+// state never silently falls back to an older seed. readFile is os.ReadFile
+// in production.
+func Load(p config.Provider, id age.Identity, stateFile string, readFile func(string) ([]byte, error)) (envelope.RefreshToken, error) {
+	data, err := readFile(stateFile)
+	switch {
+	case err == nil:
+		e, err := Open(id, data)
+		if err == nil {
+			err = envelope.CheckBinding(e, p)
+		}
+		if err != nil {
+			return envelope.RefreshToken{}, fmt.Errorf("provider %s: state file %s: %w", p.Name, stateFile, err)
+		}
+		return envelope.RefreshToken{Token: e.RefreshToken, Envelope: &e}, nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return envelope.RefreshToken{}, fmt.Errorf("provider %s: reading the state file: %w", p.Name, err)
+	}
+
+	seed := p.Credential.OAuth2.RefreshTokenFile
+	if seed == "" {
+		return envelope.RefreshToken{}, fmt.Errorf("%w: provider %s has no %s; run consent --provider %s", ErrNoState, p.Name, stateFile, p.Name)
+	}
+	if data, err = readFile(seed); err != nil {
+		return envelope.RefreshToken{}, fmt.Errorf("provider %s: credential.refresh_token_file: %w", p.Name, err)
+	}
+	rt, err := envelope.ParseRefreshTokenFile(data)
+	if err == nil && rt.Envelope != nil {
+		err = envelope.CheckBinding(*rt.Envelope, p)
+	}
+	if err != nil {
+		return envelope.RefreshToken{}, fmt.Errorf("provider %s: credential.refresh_token_file: %w", p.Name, err)
+	}
+	return rt, nil
 }
 
 // WriteAtomic replaces path with data. It writes a 0600 temp file in path's
@@ -95,7 +163,7 @@ func WriteAtomic(path string, data []byte) (err error) {
 
 // syncDir fsyncs a directory so a rename inside it is durable.
 func syncDir(dir string) error {
-	d, err := os.Open(dir) //nolint:gosec // G304: dir is the configured state_file's directory.
+	d, err := os.Open(dir) //nolint:gosec // G304: dir is the configured state_dir.
 	if err != nil {
 		return err
 	}
@@ -110,7 +178,7 @@ func syncDir(dir string) error {
 type State struct {
 	// Rotated is true once the token endpoint issued a new refresh token.
 	Rotated bool
-	// Persisted is true when the latest rotated token was written to state_file.
+	// Persisted is true when the latest rotated token was written to the state file.
 	Persisted bool
 	// Seq is the seq of the latest rotation (0 before any).
 	Seq uint64
@@ -128,36 +196,30 @@ type Deps struct {
 	Seq uint64
 }
 
-// Handler persists rotated refresh tokens for one instance. OnRotate is meant
+// Handler persists rotated refresh tokens for one provider. OnRotate is meant
 // as credential.Deps.OnRotate. It is safe for concurrent use.
 type Handler struct {
-	base       envelope.Envelope // binding fields from config
-	recipients []age.Recipient
-	stateFile  string
-	now        func() time.Time
-	log        *slog.Logger
+	base      envelope.Envelope // binding fields from config
+	recipient age.Recipient
+	stateFile string
+	now       func() time.Time
+	log       *slog.Logger
 
 	mu    sync.Mutex
 	state State
 }
 
-// New builds a Handler from cfg's instance name, oauth2 credential binding
-// fields and rotation settings. cfg must be an oauth2_refresh config.
-func New(cfg config.Config, d Deps) *Handler {
-	o := cfg.Credential.OAuth2
+// New builds a Handler that seals provider p's envelopes (p's name and oauth2
+// binding fields) to recipient and writes them to stateFile. p must be an
+// oauth2_refresh provider; recipient is the one derived from the age identity.
+func New(p config.Provider, recipient age.Recipient, stateFile string, d Deps) *Handler {
 	h := &Handler{
-		base: envelope.Envelope{
-			Instance: cfg.Name,
-			Issuer:   o.Issuer,
-			TokenURL: o.TokenURL,
-			ClientID: o.ClientID,
-			Scopes:   o.Scopes,
-		},
-		recipients: cfg.Rotation.Recipients,
-		stateFile:  cfg.Rotation.StateFile,
-		now:        d.Now,
-		log:        d.Logger,
-		state:      State{Seq: d.Seq},
+		base:      binding(p),
+		recipient: recipient,
+		stateFile: stateFile,
+		now:       d.Now,
+		log:       d.Logger,
+		state:     State{Seq: d.Seq},
 	}
 	if h.now == nil {
 		h.now = time.Now
@@ -168,10 +230,23 @@ func New(cfg config.Config, d Deps) *Handler {
 	return h
 }
 
-// OnRotate records a newly issued refresh token. With recipients configured it
-// seals a v1 envelope (next seq, rotated_at from the clock) and writes it
-// atomically to state_file. It returns nil only when the token was persisted;
-// otherwise ErrNotPersisted, ErrSeal or ErrWrite, none of which carry values.
+// binding returns the envelope fields that bind a token to oauth2 provider p,
+// without a refresh token.
+func binding(p config.Provider) envelope.Envelope {
+	o := p.Credential.OAuth2
+	return envelope.Envelope{
+		Instance: p.Name,
+		Issuer:   o.Issuer,
+		TokenURL: o.TokenURL,
+		ClientID: o.ClientID,
+		Scopes:   o.Scopes,
+	}
+}
+
+// OnRotate records a newly issued refresh token: it seals a v1 envelope (next
+// seq, rotated_at from the clock) and writes it atomically to the state file.
+// It returns nil only when the token was persisted; otherwise ErrSeal or
+// ErrWrite, neither of which carries values.
 func (h *Handler) OnRotate(refreshToken string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -186,14 +261,11 @@ func (h *Handler) OnRotate(refreshToken string) error {
 
 // persist seals and writes the envelope for the current seq. The caller holds mu.
 func (h *Handler) persist(refreshToken string) error {
-	if len(h.recipients) == 0 {
-		return ErrNotPersisted
-	}
 	e := h.base
 	e.RefreshToken = refreshToken
 	e.RotatedAt = h.now().UTC()
 	e.Seq = h.state.Seq
-	data, err := Seal(h.recipients, e)
+	data, err := Seal([]age.Recipient{h.recipient}, e)
 	if err != nil {
 		h.log.Error("rotation state not persisted", "class", ClassSeal)
 		return ErrSeal

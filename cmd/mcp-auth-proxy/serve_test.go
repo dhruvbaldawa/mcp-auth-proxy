@@ -1,5 +1,5 @@
-// ABOUTME: Tests for the serve subcommand through its real wiring: the policy
-// ABOUTME: refusal, seq continuity into rotation, graceful drain, and the built binary.
+// ABOUTME: Tests for the serve subcommand through its real wiring: the policy refusal,
+// ABOUTME: state precedence and seq continuity, per-provider tokens, drain, the binary.
 
 package main
 
@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,12 +28,14 @@ import (
 	"filippo.io/age"
 
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/envelope"
+	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/rotation"
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/testutil"
 )
 
 // Obviously fake secrets, registered with the hygiene harness.
 const (
 	serveInbound  = "fake-serve-inbound-token-01"
+	serveInbound2 = "fake-serve-inbound-token-02"
 	serveStatic   = "fake-serve-static-key-01"
 	serveRefresh  = "fake-serve-refresh-token-07"
 	serveRotated  = "fake-serve-rotated-token-08"
@@ -44,7 +47,7 @@ const (
 func newServeHygiene(t *testing.T) *testutil.Hygiene {
 	t.Helper()
 	h := testutil.NewHygiene(t)
-	h.Register(serveInbound, serveStatic, serveRefresh, serveRotated, serveAccess)
+	h.Register(serveInbound, serveInbound2, serveStatic, serveRefresh, serveRotated, serveAccess)
 	return h
 }
 
@@ -65,16 +68,17 @@ func staticServeConfig(t *testing.T, upstream string) string {
 	in := writeFile(t, dir, "inbound", serveInbound)
 	val := writeFile(t, dir, "value", serveStatic)
 	return writeFile(t, dir, "config.yaml", fmt.Sprintf(`
-name: static-test
 listen: "127.0.0.1:0"
-inbound_token_file: %s
 allow_insecure_loopback: true
-credential:
-  type: static
-  value_file: %s
-routes:
-  - prefix: /mcp
-    upstream: %s
+providers:
+  - name: static-test
+    inbound_token_file: %s
+    credential:
+      type: static
+      value_file: %s
+    routes:
+      - prefix: /mcp
+        upstream: %s
 `, in, val, upstream))
 }
 
@@ -106,12 +110,17 @@ func startServe(ctx context.Context, cfgPath string, stdout io.Writer, stderr io
 	return code
 }
 
-// call sends method to url with the inbound bearer and returns status and
+// call sends method to url with the first provider's inbound bearer.
+func call(_ *testing.T, method, url string) (int, string) {
+	return callWith(serveInbound, method, url)
+}
+
+// callWith sends method to url with bearer token and returns status and
 // body; a transport failure gives status 0 and the error text. It never calls
 // t.Fatal, so goroutines may use it.
-func call(_ *testing.T, method, url string) (int, string) {
+func callWith(token, method, url string) (int, string) {
 	req, _ := http.NewRequestWithContext(context.Background(), method, url, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
-	req.Header.Set("Authorization", "Bearer "+serveInbound)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -156,12 +165,14 @@ func TestServeFlagsAndPolicyRefusal(t *testing.T) {
 	}
 }
 
-func TestServeSeqContinuesFromStartupEnvelope(t *testing.T) {
-	h := newServeHygiene(t)
-	var tokenReqs atomic.Int32
-	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// rotatingTokenEndpoint mints serveAccess and rotates to serveRotated when
+// sent serveRefresh; any other refresh token is invalid_grant.
+func rotatingTokenEndpoint(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var reqs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
-		tokenReqs.Add(1)
+		reqs.Add(1)
 		if r.PostForm.Get("refresh_token") != serveRefresh {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, `{"error":"invalid_grant"}`)
@@ -170,88 +181,116 @@ func TestServeSeqContinuesFromStartupEnvelope(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer","expires_in":3600,"refresh_token":%q}`, serveAccess, serveRotated)
 	}))
-	t.Cleanup(tokens.Close)
-	var upstreamAuth atomic.Value
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamAuth.Store(r.Header.Get("Authorization"))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
-	}))
-	t.Cleanup(up.Close)
+	t.Cleanup(srv.Close)
+	return srv, &reqs
+}
 
+// oauthServe is a temp dir holding an age identity, a state dir and the
+// config of one oauth2 provider "readwise" (route /mcp) plus one static
+// provider "static" (route /static) with its own inbound token.
+type oauthServe struct {
+	dir, stateDir, cfg, tokenURL string
+	id                           *age.HybridIdentity
+}
+
+func newOAuthServe(t *testing.T, tokenURL, upstream, seed string) oauthServe {
+	t.Helper()
 	id, err := age.GenerateHybridIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	tokenURL := tokens.URL + "/token"
-	env, err := envelope.Encode(envelope.Envelope{
-		Instance: "readwise", TokenURL: tokenURL, ClientID: serveClientID,
-		Scopes: []string{"read"}, RefreshToken: serveRefresh, Seq: 7,
-	})
-	if err != nil {
+	stateDir := filepath.Join(dir, "state")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	state := filepath.Join(dir, "readwise.refresh.age")
+	seedLine := ""
+	if seed != "" {
+		seedLine = "      refresh_token_file: " + writeFile(t, dir, "seed", seed) + "\n"
+	}
 	cfg := writeFile(t, dir, "config.yaml", fmt.Sprintf(`
-name: readwise
 listen: "127.0.0.1:0"
-inbound_token_file: %s
 allow_insecure_loopback: true
-credential:
-  type: oauth2_refresh
-  token_url: %s
-  client_id: %s
-  refresh_token_file: %s
-  scopes: [read]
-rotation:
-  age_recipients: [%q]
-  state_file: %s
-routes:
-  - prefix: /mcp
-    upstream: %s/mcp
-`, writeFile(t, dir, "inbound", serveInbound), tokenURL, serveClientID,
-		writeFile(t, dir, "refresh", string(env)), id.Recipient().String(), state, up.URL))
+age_identity_file: %s
+state_dir: %s
+providers:
+  - name: readwise
+    inbound_token_file: %s
+    credential:
+      type: oauth2_refresh
+      token_url: %s
+      client_id: %s
+%s      scopes: [read]
+    routes:
+      - prefix: /mcp
+        upstream: %s
+  - name: static
+    inbound_token_file: %s
+    credential:
+      type: static
+      value_file: %s
+    routes:
+      - prefix: /static
+        upstream: %s
+`, writeFile(t, dir, "age.key", id.String()), stateDir, writeFile(t, dir, "inbound", serveInbound), tokenURL, serveClientID,
+		seedLine, upstream, writeFile(t, dir, "inbound2", serveInbound2), writeFile(t, dir, "value", serveStatic), upstream))
+	return oauthServe{dir: dir, stateDir: stateDir, cfg: cfg, tokenURL: tokenURL, id: id}
+}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	code := startServe(ctx, cfg, h, h)
-	addr := listenAddr(t, h)
+// boundEnvelope is a readwise envelope for tokenURL carrying serveRefresh.
+func boundEnvelope(tokenURL string, seq uint64) envelope.Envelope {
+	return envelope.Envelope{Instance: "readwise", TokenURL: tokenURL, ClientID: serveClientID,
+		Scopes: []string{"read"}, RefreshToken: serveRefresh, Seq: seq}
+}
 
-	status, body := call(t, http.MethodGet, "http://"+addr+"/readyz")
-	if status != http.StatusOK || body != `{"ready":true,"rotated":true,"persisted":true}`+"\n" {
-		t.Fatalf("/readyz = %d %q", status, body)
-	}
-	if status, _ := call(t, http.MethodPost, "http://"+addr+"/mcp"); status != http.StatusOK {
-		t.Fatalf("proxied call = %d", status)
-	}
-	if upstreamAuth.Load() != "Bearer "+serveAccess {
-		t.Fatal("upstream did not receive the minted access token")
-	}
-
-	ct, err := os.ReadFile(state) //nolint:gosec // G304: the test's own temp file.
+// writeSealedState seals e for id into the readwise state file.
+func (o oauthServe) writeSealedState(t *testing.T, id *age.HybridIdentity, e envelope.Envelope) {
+	t.Helper()
+	b, err := rotation.Seal([]age.Recipient{id.Recipient()}, e)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := age.Decrypt(bytes.NewReader(ct), id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plain, err := io.ReadAll(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := envelope.Decode(plain)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Seq != 8 || got.RefreshToken != serveRotated || got.Instance != "readwise" {
-		t.Fatalf("state file holds %v, want seq 8 with the rotated token", got)
-	}
-	if tokenReqs.Load() != 1 {
-		t.Fatalf("token requests = %d, want 1 (the startup mint)", tokenReqs.Load())
-	}
+	writeFile(t, o.stateDir, "readwise.age", string(b))
+}
 
+// readState decrypts the readwise state file.
+func (o oauthServe) readState(t *testing.T) envelope.Envelope {
+	t.Helper()
+	ct, err := os.ReadFile(filepath.Join(o.stateDir, "readwise.age")) //nolint:gosec // G304: the test's own temp file.
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := rotation.Open(o.id, ct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// recordingUpstream answers every request with an empty result and records
+// each request's path and credential header.
+func recordingUpstream(t *testing.T) (*httptest.Server, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var seen []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.URL.Path+" "+r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+	}))
+	t.Cleanup(up.Close)
+	return up, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(seen)
+	}
+}
+
+// stopServe cancels serve and waits for exit 0.
+func stopServe(t *testing.T, cancel context.CancelFunc, code <-chan int) {
+	t.Helper()
 	cancel()
 	select {
 	case c := <-code:
@@ -260,6 +299,135 @@ routes:
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("serve did not stop")
+	}
+}
+
+// TestServeStartsFromStateFile: the state file wins over the seed, seq
+// continues from it into the next rotation, and the rotated token is written
+// back sealed to the identity's recipient.
+func TestServeStartsFromStateFile(t *testing.T) {
+	h := newServeHygiene(t)
+	tokens, tokenReqs := rotatingTokenEndpoint(t)
+	up, seen := recordingUpstream(t)
+	// The seed holds a token the endpoint rejects: using it would fail the mint.
+	o := newOAuthServe(t, tokens.URL+"/token", up.URL+"/mcp", "fake-stale-seed-token-0000")
+	o.writeSealedState(t, o.id, boundEnvelope(o.tokenURL, 7))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	code := startServe(ctx, o.cfg, h, h)
+	addr := listenAddr(t, h)
+
+	status, body := call(t, http.MethodGet, "http://"+addr+"/readyz")
+	want := `{"ready":true,"providers":{"readwise":{"ready":true,"rotated":true,"persisted":true},"static":{"ready":true,"rotated":false,"persisted":false}}}` + "\n"
+	if status != http.StatusOK || body != want {
+		t.Fatalf("/readyz = %d %q", status, body)
+	}
+	if status, _ := call(t, http.MethodPost, "http://"+addr+"/mcp"); status != http.StatusOK {
+		t.Fatalf("proxied call = %d", status)
+	}
+	if got := seen(); len(got) != 1 || got[0] != "/mcp Bearer "+serveAccess {
+		t.Fatal("upstream did not receive the minted access token")
+	}
+	if got := o.readState(t); got.Seq != 8 || got.RefreshToken != serveRotated || got.Instance != "readwise" {
+		t.Fatalf("state file holds %v, want seq 8 with the rotated token", got)
+	}
+	if tokenReqs.Load() != 1 {
+		t.Fatalf("token requests = %d, want 1 (the startup mint)", tokenReqs.Load())
+	}
+	stopServe(t, cancel, code)
+}
+
+// TestServeFallsBackToSeed: without a state file the seed is used, and the
+// first rotation creates the state file.
+func TestServeFallsBackToSeed(t *testing.T) {
+	h := newServeHygiene(t)
+	tokens, _ := rotatingTokenEndpoint(t)
+	up, _ := recordingUpstream(t)
+	o := newOAuthServe(t, tokens.URL+"/token", up.URL+"/mcp", serveRefresh)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	code := startServe(ctx, o.cfg, h, h)
+	addr := listenAddr(t, h)
+	if status, body := call(t, http.MethodGet, "http://"+addr+"/readyz"); status != http.StatusOK || !strings.Contains(body, `"readwise":{"ready":true,"rotated":true,"persisted":true}`) {
+		t.Fatalf("/readyz = %d %q", status, body)
+	}
+	if got := o.readState(t); got.Seq != 1 || got.RefreshToken != serveRotated {
+		t.Fatalf("state file holds %v, want seq 1 with the rotated token", got)
+	}
+	stopServe(t, cancel, code)
+}
+
+// TestServeProviderTokensAreSeparate: through the real wiring, each
+// provider's inbound token reaches only its own routes, with its own credential.
+func TestServeProviderTokensAreSeparate(t *testing.T) {
+	h := newServeHygiene(t)
+	tokens, _ := rotatingTokenEndpoint(t)
+	up, seen := recordingUpstream(t)
+	o := newOAuthServe(t, tokens.URL+"/token", up.URL+"/mcp", serveRefresh)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	code := startServe(ctx, o.cfg, h, h)
+	addr := listenAddr(t, h)
+	base := "http://" + addr
+	for _, tc := range []struct {
+		token, path string
+		want        int
+	}{
+		{serveInbound2, "/mcp", http.StatusUnauthorized},
+		{serveInbound, "/static", http.StatusUnauthorized},
+		{serveInbound, "/mcp", http.StatusOK},
+		{serveInbound2, "/static", http.StatusOK},
+	} {
+		if status, _ := callWith(tc.token, http.MethodPost, base+tc.path); status != tc.want {
+			t.Errorf("%s with the other token = %d, want %d", tc.path, status, tc.want)
+		}
+	}
+	if got := seen(); len(got) != 2 || got[0] != "/mcp Bearer "+serveAccess || got[1] != "/mcp Bearer "+serveStatic {
+		t.Fatalf("upstream saw %d requests; want only the two authorized ones with their own credentials", len(got))
+	}
+	stopServe(t, cancel, code)
+}
+
+// TestServeRefusesBadState: an existing state file the identity can't open,
+// or one bound to another provider, fails startup before listening.
+func TestServeRefusesBadState(t *testing.T) {
+	other, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, says string
+		write      func(o oauthServe)
+	}{
+		{"wrong identity", "cannot decrypt", func(o oauthServe) { o.writeSealedState(t, other, boundEnvelope(o.tokenURL, 3)) }},
+		{"binding mismatch", "does not match config: client_id", func(o oauthServe) {
+			e := boundEnvelope(o.tokenURL, 3)
+			e.ClientID = "another-client"
+			o.writeSealedState(t, o.id, e)
+		}},
+		{"no state and no seed", "no state file and no refresh_token_file seed", func(oauthServe) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newServeHygiene(t)
+			o := newOAuthServe(t, "https://auth.example/token", "https://mcp.example/mcp", "")
+			tc.write(o)
+			d := defaultServeDeps()
+			listened := false
+			d.listen = func(context.Context, string) (net.Listener, error) {
+				listened = true
+				return nil, errors.New("unexpected listen")
+			}
+			code := runServe(context.Background(), []string{"--config", o.cfg, "--skeleton-no-policy"}, h, h, d)
+			if code != exitError || listened {
+				t.Fatalf("exit = %d listened = %v, want %d before listening", code, listened, exitError)
+			}
+			if !strings.Contains(h.Output(), tc.says) || !strings.Contains(h.Output(), "readwise") {
+				t.Fatalf("stderr = %q, want %q naming the provider", h.Output(), tc.says)
+			}
+		})
 	}
 }
 

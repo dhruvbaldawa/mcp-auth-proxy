@@ -84,8 +84,9 @@ func (e *upstreamError) Error() string { return "proxy: " + e.f.decision }
 // to exactly up (no path suffix, no query, Host = up's host) with only the
 // allowlisted headers; ModifyResponse turns redirects and encoded bodies into
 // 502s and strips every response header outside the allowlist; ErrorHandler
-// writes the fixed 502 body. Streams flush on every write.
-func newReverseProxy(rt config.Route, up *url.URL, d Deps) http.Handler {
+// writes the fixed 502 body. Streams flush on every write. cred is the route's
+// provider credential.
+func newReverseProxy(rt config.Route, up *url.URL, cred credential.Source, d Deps) http.Handler {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			u := *up
@@ -96,7 +97,7 @@ func newReverseProxy(rt config.Route, up *url.URL, d Deps) http.Handler {
 		},
 		Transport: &credentialTransport{
 			base:   d.Transport,
-			cred:   d.Credential,
+			cred:   cred,
 			origin: origin(up),
 			route:  rt.Prefix,
 			obs:    d.Observer,

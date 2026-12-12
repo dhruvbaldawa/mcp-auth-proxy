@@ -1,5 +1,5 @@
-// ABOUTME: Tests for the rotation state writer: decryption with a hybrid test identity,
-// ABOUTME: atomicity, file mode, symlink replacement, failure paths and secret hygiene.
+// ABOUTME: Tests for the encrypted state: sealing and atomic writes, Open, the
+// ABOUTME: startup precedence of Load, failure paths and secret hygiene.
 
 package rotation
 
@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,10 +35,9 @@ const (
 
 var fixedNow = time.Date(2026, 12, 12, 10, 30, 0, 0, time.UTC)
 
-// testConfig returns an oauth2 config for instance "readwise" whose rotation
-// writes to stateFile for recipients.
-func testConfig(stateFile string, recipients ...age.Recipient) config.Config {
-	return config.Config{
+// testProvider returns the oauth2 provider "readwise".
+func testProvider() config.Provider {
+	return config.Provider{
 		Name: "readwise",
 		Credential: config.Credential{
 			Type: config.CredentialOAuth2Refresh,
@@ -48,7 +48,6 @@ func testConfig(stateFile string, recipients ...age.Recipient) config.Config {
 				Issuer:   "https://readwise.io/o/",
 			},
 		},
-		Rotation: config.Rotation{Recipients: recipients, StateFile: stateFile},
 	}
 }
 
@@ -104,7 +103,7 @@ func TestOnRotateWritesSealedEnvelope(t *testing.T) {
 	id := newIdentity(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "readwise.refresh.age")
-	h := New(testConfig(path, id.Recipient()), Deps{Now: func() time.Time { return fixedNow }, Logger: hy.Logger()})
+	h := New(testProvider(), id.Recipient(), path, Deps{Now: func() time.Time { return fixedNow }, Logger: hy.Logger()})
 
 	for i, tok := range []string{fakeRotated1, fakeRotated2} {
 		wantSeq := uint64(i + 1)
@@ -127,8 +126,8 @@ func TestOnRotateWritesSealedEnvelope(t *testing.T) {
 		if !e.RotatedAt.Equal(fixedNow) {
 			t.Errorf("rotated_at = %v, want %v", e.RotatedAt, fixedNow)
 		}
-		// The written envelope binds to the config it came from.
-		if err := envelope.CheckBinding(e, testConfig(path)); err != nil {
+		// The written envelope binds to the provider it came from.
+		if err := envelope.CheckBinding(e, testProvider()); err != nil {
 			t.Errorf("CheckBinding: %v", err)
 		}
 		for _, secret := range []string{fakeRotated1, fakeRotated2} {
@@ -163,7 +162,7 @@ func TestSeqContinuesFromStartupEnvelope(t *testing.T) {
 	hy.Register(fakeRotated1)
 	id := newIdentity(t)
 	path := filepath.Join(t.TempDir(), "state.age")
-	h := New(testConfig(path, id.Recipient()), Deps{Seq: 7, Logger: hy.Logger()})
+	h := New(testProvider(), id.Recipient(), path, Deps{Seq: 7, Logger: hy.Logger()})
 	if err := h.OnRotate(fakeRotated1); err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +186,7 @@ func TestSymlinkAtStateFileIsReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := New(testConfig(path, id.Recipient()), Deps{Logger: hy.Logger()})
+	h := New(testProvider(), id.Recipient(), path, Deps{Logger: hy.Logger()})
 	if err := h.OnRotate(fakeRotated1); err != nil {
 		t.Fatal(err)
 	}
@@ -206,27 +205,6 @@ func TestSymlinkAtStateFileIsReplaced(t *testing.T) {
 	}
 }
 
-func TestNoRecipientsWritesNothing(t *testing.T) {
-	hy := testutil.NewHygiene(t)
-	hy.Register(fakeRotated1)
-	dir := t.TempDir()
-	h := New(testConfig(filepath.Join(dir, "state.age")), Deps{Logger: hy.Logger()})
-	err := h.OnRotate(fakeRotated1)
-	hy.Capture(fmt.Sprint(err))
-	if !errors.Is(err, ErrNotPersisted) {
-		t.Errorf("err = %v, want ErrNotPersisted", err)
-	}
-	if got := dirEntries(t, dir); len(got) != 0 {
-		t.Errorf("dir entries = %q, want none", got)
-	}
-	if s := h.State(); s != (State{Rotated: true, Persisted: false, Seq: 1}) {
-		t.Errorf("State = %+v", s)
-	}
-	if out := hy.Output(); !strings.Contains(out, `"level":"WARN"`) || strings.Contains(out, `"level":"ERROR"`) {
-		t.Errorf("want a WARN and no ERROR, got:\n%s", out)
-	}
-}
-
 func TestReadOnlyDirectoryNotPersisted(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
@@ -236,7 +214,7 @@ func TestReadOnlyDirectoryNotPersisted(t *testing.T) {
 	id := newIdentity(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.age")
-	h := New(testConfig(path, id.Recipient()), Deps{Logger: hy.Logger()})
+	h := New(testProvider(), id.Recipient(), path, Deps{Logger: hy.Logger()})
 
 	// A first successful write, then the directory turns read-only.
 	if err := h.OnRotate(fakeRotated1); err != nil {
@@ -314,10 +292,10 @@ func TestCredentialRotationPersists(t *testing.T) {
 
 	id := newIdentity(t)
 	path := filepath.Join(t.TempDir(), "state.age")
-	cfg := testConfig(path, id.Recipient())
-	cfg.Credential.OAuth2.TokenURL = srv.URL + "/token"
-	h := New(cfg, Deps{Logger: hy.Logger()})
-	src := credential.NewOAuth2(*cfg.Credential.OAuth2, "", seed, credential.Deps{
+	p := testProvider()
+	p.Credential.OAuth2.TokenURL = srv.URL + "/token"
+	h := New(p, id.Recipient(), path, Deps{Logger: hy.Logger()})
+	src := credential.NewOAuth2(*p.Credential.OAuth2, "", seed, credential.Deps{
 		Client:   credential.NewTokenClient(5 * time.Second),
 		OnRotate: h.OnRotate,
 		Logger:   hy.Logger(),
@@ -337,5 +315,147 @@ func TestCredentialRotationPersists(t *testing.T) {
 	}
 	if !strings.Contains(hy.Output(), `"persisted":true`) {
 		t.Errorf("credential did not log persisted=true:\n%s", hy.Output())
+	}
+	// The next startup loads the rotated token from the state file.
+	rt, err := Load(p, id, path, os.ReadFile)
+	if err != nil {
+		t.Fatalf("Load after rotation: %v", err)
+	}
+	if rt.Token != fakeRotated1 || rt.Envelope == nil || rt.Envelope.Seq != 1 {
+		t.Error("Load did not return the rotated token and its seq")
+	}
+}
+
+// sealedState seals e for id's recipient, as rotation and consent write it.
+func sealedState(t *testing.T, id *age.HybridIdentity, e envelope.Envelope) []byte {
+	t.Helper()
+	b, err := Seal([]age.Recipient{id.Recipient()}, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// boundEnvelope returns an envelope bound to testProvider carrying token.
+func boundEnvelope(token string, seq uint64) envelope.Envelope {
+	e := binding(testProvider())
+	e.RefreshToken, e.Seq = token, seq
+	return e
+}
+
+func TestOpen(t *testing.T) {
+	hy := testutil.NewHygiene(t)
+	hy.Register(fakeRotated1)
+	id, other := newIdentity(t), newIdentity(t)
+	data := sealedState(t, id, boundEnvelope(fakeRotated1, 4))
+
+	e, err := Open(id, data)
+	if err != nil || e.RefreshToken != fakeRotated1 || e.Seq != 4 {
+		t.Fatalf("Open = seq %d, err %v", e.Seq, err)
+	}
+	for name, tc := range map[string]struct {
+		id   age.Identity
+		data []byte
+		want error
+	}{
+		"wrong identity": {other, data, ErrDecrypt},
+		"plaintext":      {id, []byte(`{"v":1}`), ErrDecrypt},
+		"truncated":      {id, data[:len(data)-8], ErrDecrypt},
+		"not an envelope": {id, func() []byte {
+			var buf bytes.Buffer
+			w, _ := age.Encrypt(&buf, id.Recipient())
+			_, _ = io.WriteString(w, "not json")
+			_ = w.Close()
+			return buf.Bytes()
+		}(), envelope.ErrMalformed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := Open(tc.id, tc.data)
+			hy.Capture(fmt.Sprint(err))
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Open error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestLoadPrecedence covers startup precedence: the state file wins over the
+// seed, a missing state file falls back to the seed, and anything wrong with
+// an existing state file fails startup instead of falling back.
+func TestLoadPrecedence(t *testing.T) {
+	const fakeSeed = "fake-seed-refresh-token-0042"
+	id, wrongID := newIdentity(t), newIdentity(t)
+	withSeed := testProvider()
+	withSeed.Credential.OAuth2.RefreshTokenFile = "/seed"
+	otherProvider := boundEnvelope(fakeRotated1, 1)
+	otherProvider.Instance = "todoist"
+
+	files := func(state []byte, seed string) func(string) ([]byte, error) {
+		return func(p string) ([]byte, error) {
+			switch {
+			case p == "/state/readwise.age" && state != nil:
+				return state, nil
+			case p == "/seed" && seed != "":
+				return []byte(seed), nil
+			}
+			return nil, &fs.PathError{Op: "open", Path: p, Err: fs.ErrNotExist}
+		}
+	}
+	envJSON := func(e envelope.Envelope) string {
+		b, err := envelope.Encode(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	cases := []struct {
+		name     string
+		p        config.Provider
+		id       age.Identity
+		read     func(string) ([]byte, error)
+		want     error
+		token    string
+		seq      uint64
+		envelope bool
+	}{
+		{"state preferred over seed", withSeed, id, files(sealedState(t, id, boundEnvelope(fakeRotated1, 5)), fakeSeed), nil, fakeRotated1, 5, true},
+		{"state without a seed configured", testProvider(), id, files(sealedState(t, id, boundEnvelope(fakeRotated1, 0)), ""), nil, fakeRotated1, 0, true},
+		{"missing state falls back to raw seed", withSeed, id, files(nil, fakeSeed+"\n"), nil, fakeSeed, 0, false},
+		{"missing state falls back to envelope seed", withSeed, id, files(nil, envJSON(boundEnvelope(fakeSeed, 2))), nil, fakeSeed, 2, true},
+		{"wrong identity fails", withSeed, wrongID, files(sealedState(t, id, boundEnvelope(fakeRotated1, 5)), fakeSeed), ErrDecrypt, "", 0, false},
+		{"state binding mismatch fails", withSeed, id, files(sealedState(t, id, otherProvider), fakeSeed), envelope.ErrBindingMismatch, "", 0, false},
+		{"seed binding mismatch fails", withSeed, id, files(nil, envJSON(otherProvider)), envelope.ErrBindingMismatch, "", 0, false},
+		{"malformed seed fails", withSeed, id, files(nil, "has space "+fakeSeed), envelope.ErrMalformedRawToken, "", 0, false},
+		{"no state and no seed", testProvider(), id, files(nil, ""), ErrNoState, "", 0, false},
+		{"seed configured but missing", withSeed, id, files(nil, ""), fs.ErrNotExist, "", 0, false},
+		{"unreadable state does not fall back", withSeed, id, func(p string) ([]byte, error) {
+			if p == "/seed" {
+				return []byte(fakeSeed), nil
+			}
+			return nil, &fs.PathError{Op: "open", Path: p, Err: fs.ErrPermission}
+		}, fs.ErrPermission, "", 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hy := testutil.NewHygiene(t)
+			hy.Register(fakeSeed, fakeRotated1)
+			rt, err := Load(tc.p, tc.id, "/state/readwise.age", tc.read)
+			if err != nil {
+				hy.Capture(err.Error())
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Load error = %v, want %v", err, tc.want)
+			}
+			if tc.want != nil {
+				if !strings.Contains(err.Error(), "readwise") {
+					t.Errorf("error %q does not name the provider", err)
+				}
+				return
+			}
+			if rt.Token != tc.token || (rt.Envelope != nil) != tc.envelope || (rt.Envelope != nil && rt.Envelope.Seq != tc.seq) {
+				t.Fatalf("Load returned the wrong token or envelope (has envelope %v)", rt.Envelope != nil)
+			}
+		})
 	}
 }

@@ -239,8 +239,8 @@ func (b *browser) text() string {
 	return b.buf.String()
 }
 
-// runFlow runs consent against f and returns the stdout bytes, the error and
-// the browser. Every output and error goes through the hygiene harness.
+// runFlow runs consent against f and returns the result as Output encodes it,
+// the error and the browser. Every output and error goes through the hygiene harness.
 func runFlow(t *testing.T, f *fakeAS, o Options, allowLoopback bool) ([]byte, *browser, error) {
 	t.Helper()
 	return runFlowProbe(t, f, o, allowLoopback, false)
@@ -261,7 +261,12 @@ func runFlowProbe(t *testing.T, f *fakeAS, o Options, allowLoopback, probe bool)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	// A plain client that would follow redirects: Run itself must refuse them (S5).
-	out, err := Run(ctx, o, Deps{Client: &http.Client{}, Listener: ln, Stderr: b, AllowInsecureLoopback: allowLoopback})
+	res, err := Run(ctx, o, Deps{Client: &http.Client{}, Listener: ln, Stderr: b, AllowInsecureLoopback: allowLoopback})
+	var out []byte
+	if err == nil {
+		// The --force encoding, so assertions see every field the result carries.
+		out, err = Output(res.Envelope, res.ClientSecret)
+	}
 	if err != nil {
 		h.Capture(err.Error())
 	}

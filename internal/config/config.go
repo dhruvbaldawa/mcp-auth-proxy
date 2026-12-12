@@ -10,13 +10,13 @@ package config
 
 import (
 	"errors"
-
-	"filippo.io/age"
+	"path/filepath"
 )
 
 // Defaults applied by Parse when the key is absent.
 const (
 	DefaultListen       = ":8080"
+	DefaultStateDir     = "/var/lib/mcp-auth-proxy"
 	DefaultStaticHeader = "Authorization"
 	DefaultStaticFormat = "Bearer {{value}}"
 	// ValuePlaceholder is replaced by the static credential value in Format.
@@ -40,13 +40,12 @@ var ReservedPaths = []string{"/healthz", "/readyz"}
 // Named errors. Parse wraps one of these (via %w) so callers and tests can
 // match the failure class with errors.Is.
 var (
-	ErrInvalid         = errors.New("invalid config")
-	ErrInlineSecret    = errors.New("inline secret in config")
-	ErrUnknownKey      = errors.New("unknown config key")
-	ErrWildcardTools   = errors.New(`allow_tools "*" requires allow_all_tools: true`)
-	ErrInsecureURL     = errors.New("insecure URL")
-	ErrRouteConflict   = errors.New("route conflict")
-	ErrLegacyRecipient = errors.New("age recipient is not post-quantum")
+	ErrInvalid        = errors.New("invalid config")
+	ErrInlineSecret   = errors.New("inline secret in config")
+	ErrUnknownKey     = errors.New("unknown config key")
+	ErrInsecureURL    = errors.New("insecure URL")
+	ErrRouteConflict  = errors.New("route conflict")
+	ErrLegacyIdentity = errors.New("age identity is not post-quantum")
 )
 
 // CredentialType selects how the upstream credential is obtained.
@@ -70,16 +69,42 @@ const (
 
 // Config is a validated configuration with defaults applied.
 type Config struct {
-	// Name identifies this instance; refresh-token envelopes bind to it.
-	Name             string
-	Listen           string
-	InboundTokenFile string
+	Listen string
+	// AgeIdentityFile holds the post-quantum age identity that decrypts and
+	// (through its derived recipient) encrypts every provider's state file.
+	// It is required when any provider uses oauth2_refresh.
+	AgeIdentityFile string
+	// StateDir holds one encrypted state file per oauth2 provider (StatePath).
+	StateDir string
 	// AllowInsecureLoopback permits http:// URLs whose host is 127.0.0.1,
 	// localhost or [::1]. It exists for tests and never permits other hosts.
 	AllowInsecureLoopback bool
-	Credential            Credential
-	Rotation              Rotation
-	Routes                []Route
+	Providers             []Provider
+}
+
+// Provider is one upstream credential with its own inbound token and routes.
+type Provider struct {
+	// Name identifies the provider; refresh-token envelopes bind to it and its
+	// state file is named after it.
+	Name             string
+	InboundTokenFile string
+	Credential       Credential
+	Routes           []Route
+}
+
+// StatePath returns the encrypted state file of the named provider.
+func (c Config) StatePath(provider string) string {
+	return filepath.Join(c.StateDir, provider+".age")
+}
+
+// Provider returns the provider with the given name.
+func (c Config) Provider(name string) (Provider, bool) {
+	for _, p := range c.Providers {
+		if p.Name == name {
+			return p, true
+		}
+	}
+	return Provider{}, false
 }
 
 // Credential holds exactly one of OAuth2 or Static, matching Type.
@@ -92,14 +117,21 @@ type Credential struct {
 // OAuth2 configures an oauth2_refresh credential.
 type OAuth2 struct {
 	TokenURL string
+	// ClientID may be empty until consent --register has issued one; serve
+	// refuses to start a provider without it.
 	ClientID string
 	// ClientSecretFile is empty for public clients.
 	ClientSecretFile string
+	// RefreshTokenFile is an optional seed (raw token or v1 envelope), read
+	// only when the provider's state file does not exist.
 	RefreshTokenFile string
 	Scopes           []string
 	AuthStyle        AuthStyle
 	// Issuer is optional; when set, an envelope's issuer must equal it.
 	Issuer string
+	// CallbackPort is the loopback port the client's redirect URI was
+	// registered with (0 when unset); consent reuses it.
+	CallbackPort int
 }
 
 // Static configures a static credential injected as Header: Format.
@@ -109,30 +141,17 @@ type Static struct {
 	Format    string
 }
 
-// Rotation configures encrypted persistence of rotated refresh tokens.
-// It is disabled when Recipients is empty.
-type Rotation struct {
-	// AgeRecipients are the configured age1pq1 strings, in order.
-	AgeRecipients []string
-	// Recipients are the parsed post-quantum recipients, aligned with AgeRecipients.
-	Recipients []age.Recipient
-	StateFile  string
-}
-
-// Enabled reports whether rotated tokens are persisted.
-func (r Rotation) Enabled() bool { return len(r.Recipients) > 0 }
-
 // Route maps an exact path prefix to one upstream MCP endpoint and its policy.
 type Route struct {
 	Prefix   string
 	Upstream string
 	// AllowMethods is never nil after Parse; an explicit empty list denies all.
 	AllowMethods []string
-	// AllowTools holds exact tool names; empty denies every tool call.
+	// AllowTools is nil when every tool is allowed; otherwise it locks the
+	// route to these exact names (empty denies every tool call).
 	AllowTools []string
-	// AllowAllTools is true only when allow_tools is ["*"] and the
-	// allow_all_tools opt-in is set.
-	AllowAllTools        bool
+	// DenyTools blocks these exact names even when AllowTools allows them.
+	DenyTools            []string
 	AllowClientResponses bool
 	AllowGetStream       bool
 }

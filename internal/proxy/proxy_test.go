@@ -527,7 +527,7 @@ func TestInvalidGrantAtStartup(t *testing.T) {
 		t.Fatal("a request without a credential reached the upstream")
 	}
 	res, body = hn.do(http.MethodGet, "/readyz", "", func(r *http.Request) { r.Header.Del("Authorization") })
-	if res.StatusCode != http.StatusServiceUnavailable || body != `{"ready":false,"rotated":false,"persisted":false}`+"\n" {
+	if res.StatusCode != http.StatusServiceUnavailable || body != `{"ready":false,"providers":{"test":{"ready":false,"rotated":false,"persisted":false}}}`+"\n" {
 		t.Fatalf("/readyz = %d %q", res.StatusCode, body)
 	}
 	if ep.count() != 1 {
@@ -543,8 +543,10 @@ func TestHealthAndReadiness(t *testing.T) {
 		rotated, persisted bool
 	}{{"no rotation", false, false}, {"rotated, persisted", true, true}, {"rotated, not persisted", true, false}} {
 		t.Run(tc.name, func(t *testing.T) {
-			hn := newHarness(t, cfg, static(cfg), func(d *Deps) {
-				d.Rotation = func() (bool, bool) { return tc.rotated, tc.persisted }
+			hn := serveProviders(t, nil, func(*testutil.Hygiene) []Provider {
+				return []Provider{{Config: cfg, InboundToken: fakeInbound,
+					Credential: credential.NewStatic(*cfg.Credential.Static, fakeStatic),
+					Rotation:   func() (bool, bool) { return tc.rotated, tc.persisted }}}
 			})
 			noAuth := func(r *http.Request) { r.Header.Del("Authorization") }
 			res, body := hn.do(http.MethodGet, "/healthz", "", noAuth)
@@ -555,14 +557,16 @@ func TestHealthAndReadiness(t *testing.T) {
 				t.Fatal("health request not logged with decision health")
 			}
 			res, body = hn.do(http.MethodGet, "/readyz", "", noAuth)
-			var got map[string]bool
+			var got struct {
+				Ready     bool
+				Providers map[string]providerHealth
+			}
 			if err := json.Unmarshal([]byte(body), &got); err != nil {
 				t.Fatal(err)
 			}
-			want := map[string]bool{"ready": true, "rotated": tc.rotated, "persisted": tc.persisted}
-			if res.StatusCode != http.StatusOK || len(got) != 3 || got["ready"] != want["ready"] ||
-				got["rotated"] != want["rotated"] || got["persisted"] != want["persisted"] {
-				t.Fatalf("/readyz = %d %v, want 200 %v", res.StatusCode, got, want)
+			want := providerHealth{Ready: true, Rotated: tc.rotated, Persisted: tc.persisted}
+			if res.StatusCode != http.StatusOK || !got.Ready || len(got.Providers) != 1 || got.Providers["test"] != want {
+				t.Fatalf("/readyz = %d %+v, want 200 with test %+v", res.StatusCode, got, want)
 			}
 		})
 	}
@@ -711,7 +715,7 @@ func TestSSEEventsReachClientOneAtATime(t *testing.T) {
 func TestSlowHeaderClientCutOff(t *testing.T) {
 	cfg := staticConfig("https://mcp.example/mcp", "")
 	h := testutil.NewHygiene(t)
-	handler, err := New(cfg, fakeInbound, Deps{Credential: credential.NewStatic(*cfg.Credential.Static, fakeStatic), Logger: h.Logger()})
+	handler, err := New([]Provider{{Config: cfg, InboundToken: fakeInbound, Credential: credential.NewStatic(*cfg.Credential.Static, fakeStatic)}}, Deps{Logger: h.Logger()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -903,12 +907,121 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 func TestStaticCredentialHeaderMustNotBeReserved(t *testing.T) {
 	for _, h := range []string{"Mcp-Session-Id", "mcp-protocol-version", "Host", "Content-Length", "Transfer-Encoding", "Content-Type", "Accept", "Connection"} {
 		cfg := staticConfig("https://mcp.example/mcp", h)
-		if _, err := New(cfg, fakeInbound, Deps{Credential: credential.NewStatic(*cfg.Credential.Static, fakeStatic)}); err == nil {
+		if _, err := New([]Provider{{Config: cfg, InboundToken: fakeInbound, Credential: credential.NewStatic(*cfg.Credential.Static, fakeStatic)}}, Deps{}); err == nil {
 			t.Errorf("credential.header %s accepted", h)
 		}
 	}
 	cfg := staticConfig("https://mcp.example/mcp", "X-Api-Key")
-	if _, err := New(cfg, fakeInbound, Deps{Credential: credential.NewStatic(*cfg.Credential.Static, fakeStatic)}); err != nil {
+	if _, err := New([]Provider{{Config: cfg, InboundToken: fakeInbound, Credential: credential.NewStatic(*cfg.Credential.Static, fakeStatic)}}, Deps{}); err != nil {
 		t.Fatalf("X-Api-Key rejected: %v", err)
+	}
+}
+
+// twoProviders serves provider "alpha" (route /alpha, inbound fakeInbound,
+// static X-Api-Key) and "beta" (route /beta, inbound fakeInbound2, static
+// Authorization) in front of their own upstreams.
+func twoProviders(t *testing.T) (*harness, *upstream, *upstream) {
+	t.Helper()
+	upA, upB := newUpstream(t, ok), newUpstream(t, ok)
+	a := staticConfig(upA.url(), "X-Api-Key")
+	a.Name, a.Routes[0].Prefix = "alpha", "/alpha"
+	b := staticConfig(upB.url(), "")
+	b.Name, b.Routes[0].Prefix = "beta", "/beta"
+	hn := serveProviders(t, nil, func(*testutil.Hygiene) []Provider {
+		return []Provider{
+			{Config: a, InboundToken: fakeInbound, Credential: credential.NewStatic(*a.Credential.Static, fakeStatic)},
+			{Config: b, InboundToken: fakeInbound2, Credential: credential.NewStatic(*b.Credential.Static, fakeStatic)},
+		}
+	})
+	return hn, upA, upB
+}
+
+// TestInboundTokenAuthorizesOnlyItsProvider covers S10 across providers: a
+// provider's inbound token reaches its own routes, with its own credential,
+// and is rejected on another provider's routes before anything is forwarded.
+func TestInboundTokenAuthorizesOnlyItsProvider(t *testing.T) {
+	hn, upA, upB := twoProviders(t)
+	const call = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	bearer := func(tok string) func(*http.Request) {
+		return func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+tok) }
+	}
+
+	res, body := hn.do(http.MethodPost, "/beta", call, bearer(fakeInbound))
+	wantFailure(t, res, body, http.StatusUnauthorized, failUnauthorized)
+	res, body = hn.do(http.MethodPost, "/alpha/", call, bearer(fakeInbound2))
+	wantFailure(t, res, body, http.StatusUnauthorized, failUnauthorized)
+	if len(upA.requests()) != 0 || len(upB.requests()) != 0 {
+		t.Fatal("a request with another provider's token reached an upstream")
+	}
+	if !strings.Contains(hn.h.Output(), `"decision":"unauthorized"`) {
+		t.Fatal("cross-provider rejection not logged as unauthorized")
+	}
+
+	if res, _ := hn.do(http.MethodPost, "/alpha", call, bearer(fakeInbound)); res.StatusCode != http.StatusOK {
+		t.Fatalf("alpha with its own token = %d", res.StatusCode)
+	}
+	if res, _ := hn.do(http.MethodPost, "/beta", call, bearer(fakeInbound2)); res.StatusCode != http.StatusOK {
+		t.Fatalf("beta with its own token = %d", res.StatusCode)
+	}
+	ra, rb := upA.requests(), upB.requests()
+	if len(ra) != 1 || len(rb) != 1 {
+		t.Fatalf("upstream requests alpha=%d beta=%d, want 1 each", len(ra), len(rb))
+	}
+	if ra[0].header.Get("X-Api-Key") != fakeStatic || ra[0].header.Get("Authorization") != "" {
+		t.Fatal("alpha's upstream did not get alpha's credential only")
+	}
+	if rb[0].header.Get("Authorization") != "Bearer "+fakeStatic || rb[0].header.Get("X-Api-Key") != "" {
+		t.Fatal("beta's upstream did not get beta's credential only")
+	}
+
+	// An unknown path still needs a valid token first, from any provider.
+	res, body = hn.do(http.MethodPost, "/gamma", call, func(r *http.Request) { r.Header.Del("Authorization") })
+	wantFailure(t, res, body, http.StatusUnauthorized, failUnauthorized)
+	res, body = hn.do(http.MethodPost, "/gamma", call, bearer(fakeInbound2))
+	wantFailure(t, res, body, http.StatusNotFound, failNotFound)
+}
+
+func TestReadinessPerProvider(t *testing.T) {
+	up := newUpstream(t, ok)
+	a := staticConfig(up.url(), "")
+	a.Name = "alpha"
+	b := oauthConfig(up.url(), "https://oauth.example/token")
+	b.Name, b.Routes[0].Prefix = "beta", "/beta"
+	hn := serveProviders(t, nil, func(*testutil.Hygiene) []Provider {
+		return []Provider{
+			{Config: a, InboundToken: fakeInbound, Credential: credential.NewStatic(*a.Credential.Static, fakeStatic)},
+			// Never minted, so not ready.
+			{Config: b, InboundToken: fakeInbound2,
+				Credential: credential.NewOAuth2(*b.Credential.OAuth2, "", fakeRefresh, credential.Deps{}),
+				Rotation:   func() (bool, bool) { return true, false }},
+		}
+	})
+	res, body := hn.do(http.MethodGet, "/readyz", "", func(r *http.Request) { r.Header.Del("Authorization") })
+	want := `{"ready":false,"providers":{"alpha":{"ready":true,"rotated":false,"persisted":false},"beta":{"ready":false,"rotated":true,"persisted":false}}}` + "\n"
+	if res.StatusCode != http.StatusServiceUnavailable || body != want {
+		t.Fatalf("/readyz = %d %q, want 503 %q", res.StatusCode, body, want)
+	}
+}
+
+func TestNewRejectsBadProviders(t *testing.T) {
+	cfg := staticConfig("https://mcp.example/mcp", "")
+	src := credential.NewStatic(*cfg.Credential.Static, fakeStatic)
+	other := staticConfig("https://other.example/mcp", "")
+	other.Name, other.Routes[0].Prefix = "other", "/other"
+	for name, providers := range map[string][]Provider{
+		"no providers":         nil,
+		"missing credential":   {{Config: cfg, InboundToken: fakeInbound}},
+		"empty inbound token":  {{Config: cfg, Credential: src}},
+		"shared inbound token": {{Config: cfg, InboundToken: fakeInbound, Credential: src}, {Config: other, InboundToken: fakeInbound, Credential: src}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := testutil.NewHygiene(t)
+			h.Register(fakeInbound)
+			_, err := New(providers, Deps{})
+			if err == nil {
+				t.Fatal("New succeeded")
+			}
+			h.Capture(err.Error())
+		})
 	}
 }

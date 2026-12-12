@@ -1,5 +1,5 @@
 // ABOUTME: Strict YAML parsing and validation: inline-secret rejection at any
-// ABOUTME: depth, unknown keys, defaults, credential, rotation and route checks.
+// ABOUTME: depth, unknown keys, defaults, per-provider credential and route checks.
 
 package config
 
@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 
-	"filippo.io/age"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -42,13 +41,18 @@ var (
 )
 
 type rawConfig struct {
-	Name                  string        `yaml:"name"`
 	Listen                string        `yaml:"listen"`
-	InboundTokenFile      string        `yaml:"inbound_token_file"`
+	AgeIdentityFile       string        `yaml:"age_identity_file"`
+	StateDir              string        `yaml:"state_dir"`
 	AllowInsecureLoopback bool          `yaml:"allow_insecure_loopback"`
-	Credential            rawCredential `yaml:"credential"`
-	Rotation              rawRotation   `yaml:"rotation"`
-	Routes                []rawRoute    `yaml:"routes"`
+	Providers             []rawProvider `yaml:"providers"`
+}
+
+type rawProvider struct {
+	Name             string        `yaml:"name"`
+	InboundTokenFile string        `yaml:"inbound_token_file"`
+	Credential       rawCredential `yaml:"credential"`
+	Routes           []rawRoute    `yaml:"routes"`
 }
 
 // rawCredential carries the keys of both credential types; validateCredential
@@ -62,14 +66,10 @@ type rawCredential struct {
 	Scopes           []string `yaml:"scopes"`
 	AuthStyle        string   `yaml:"auth_style"`
 	Issuer           string   `yaml:"issuer"`
+	CallbackPort     int      `yaml:"callback_port"`
 	Header           string   `yaml:"header"`
 	ValueFile        string   `yaml:"value_file"`
 	Format           string   `yaml:"format"`
-}
-
-type rawRotation struct {
-	AgeRecipients []string `yaml:"age_recipients"`
-	StateFile     string   `yaml:"state_file"`
 }
 
 type rawRoute struct {
@@ -77,7 +77,7 @@ type rawRoute struct {
 	Upstream             string   `yaml:"upstream"`
 	AllowMethods         []string `yaml:"allow_methods"`
 	AllowTools           []string `yaml:"allow_tools"`
-	AllowAllTools        bool     `yaml:"allow_all_tools"`
+	DenyTools            []string `yaml:"deny_tools"`
 	AllowClientResponses bool     `yaml:"allow_client_responses"`
 	AllowGetStream       bool     `yaml:"allow_get_stream"`
 }
@@ -152,19 +152,16 @@ func findInlineSecret(n *yaml.Node, at string) error {
 	return nil
 }
 
-// ValidName reports whether name is a valid instance name, the config's
-// top-level name that refresh-token envelopes bind to.
+// ValidName reports whether name is a valid provider name, the name
+// refresh-token envelopes bind to and the state file is named after.
 func ValidName(name string) bool { return namePattern.MatchString(name) }
 
 // validate checks the decoded config and applies defaults.
 func validate(raw rawConfig) (Config, error) {
-	if !ValidName(raw.Name) {
-		return Config{}, fmt.Errorf("%w: name is required and must match %s", ErrInvalid, namePattern)
-	}
 	cfg := Config{
-		Name:                  raw.Name,
 		Listen:                raw.Listen,
-		InboundTokenFile:      raw.InboundTokenFile,
+		AgeIdentityFile:       raw.AgeIdentityFile,
+		StateDir:              raw.StateDir,
 		AllowInsecureLoopback: raw.AllowInsecureLoopback,
 	}
 	if cfg.Listen == "" {
@@ -173,52 +170,78 @@ func validate(raw rawConfig) (Config, error) {
 	if _, _, err := net.SplitHostPort(cfg.Listen); err != nil {
 		return Config{}, fmt.Errorf("%w: listen: %v", ErrInvalid, err)
 	}
-	if cfg.InboundTokenFile == "" {
-		return Config{}, fmt.Errorf("%w: inbound_token_file is required", ErrInvalid)
+	if cfg.StateDir == "" {
+		cfg.StateDir = DefaultStateDir
+	}
+	if !filepath.IsAbs(cfg.StateDir) || filepath.Clean(cfg.StateDir) != cfg.StateDir {
+		return Config{}, fmt.Errorf("%w: state_dir must be an absolute, clean path", ErrInvalid)
+	}
+	if len(raw.Providers) == 0 {
+		return Config{}, fmt.Errorf("%w: at least one provider is required", ErrInvalid)
 	}
 
-	cred, err := validateCredential(raw.Credential, cfg.AllowInsecureLoopback)
-	if err != nil {
-		return Config{}, err
-	}
-	cfg.Credential = cred
+	names := map[string]int{}
+	tokenFiles := map[string]int{}
+	needIdentity := false
+	for i, rp := range raw.Providers {
+		where := fmt.Sprintf("providers[%d]", i)
+		if !ValidName(rp.Name) {
+			return Config{}, fmt.Errorf("%w: %s.name is required and must match %s", ErrInvalid, where, namePattern)
+		}
+		// Folded, so two state files can't collide on a case-insensitive filesystem.
+		if j, dup := names[strings.ToLower(rp.Name)]; dup {
+			return Config{}, fmt.Errorf("%w: %s.name %s duplicates providers[%d].name", ErrInvalid, where, rp.Name, j)
+		}
+		names[strings.ToLower(rp.Name)] = i
+		if rp.InboundTokenFile == "" {
+			return Config{}, fmt.Errorf("%w: %s.inbound_token_file is required", ErrInvalid, where)
+		}
+		// S10: one inbound token per provider. LoadSecrets also compares the values.
+		if j, dup := tokenFiles[filepath.Clean(rp.InboundTokenFile)]; dup {
+			return Config{}, fmt.Errorf("%w: %s.inbound_token_file is also providers[%d].inbound_token_file; each provider needs its own inbound token", ErrInvalid, where, j)
+		}
+		tokenFiles[filepath.Clean(rp.InboundTokenFile)] = i
 
-	rot, err := validateRotation(raw.Rotation)
-	if err != nil {
-		return Config{}, err
+		cred, err := validateCredential(where+".credential", rp.Credential, cfg.AllowInsecureLoopback)
+		if err != nil {
+			return Config{}, err
+		}
+		needIdentity = needIdentity || cred.Type == CredentialOAuth2Refresh
+		routes, err := validateRoutes(where, rp.Routes, cfg.Providers, cfg.AllowInsecureLoopback)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.Providers = append(cfg.Providers, Provider{
+			Name:             rp.Name,
+			InboundTokenFile: rp.InboundTokenFile,
+			Credential:       cred,
+			Routes:           routes,
+		})
 	}
-	if rot.Enabled() && cred.Type != CredentialOAuth2Refresh {
-		return Config{}, fmt.Errorf("%w: rotation applies only to oauth2_refresh credentials", ErrInvalid)
+	if needIdentity && cfg.AgeIdentityFile == "" {
+		return Config{}, fmt.Errorf("%w: age_identity_file is required when a provider uses oauth2_refresh", ErrInvalid)
 	}
-	cfg.Rotation = rot
-
-	routes, err := validateRoutes(raw.Routes, cfg.AllowInsecureLoopback)
-	if err != nil {
-		return Config{}, err
-	}
-	cfg.Routes = routes
 	return cfg, nil
 }
 
-func validateCredential(rc rawCredential, allowLoopback bool) (Credential, error) {
+// validateCredential checks one provider's credential block; where is its
+// key path (providers[i].credential), used in errors.
+func validateCredential(where string, rc rawCredential, allowLoopback bool) (Credential, error) {
 	switch CredentialType(rc.Type) {
 	case CredentialOAuth2Refresh:
-		if err := rejectSet("oauth2_refresh", map[string]bool{
+		if err := rejectSet(where, "oauth2_refresh", map[string]bool{
 			"header": rc.Header != "", "value_file": rc.ValueFile != "", "format": rc.Format != "",
 		}); err != nil {
 			return Credential{}, err
 		}
-		if err := CheckURL("credential.token_url", rc.TokenURL, allowLoopback); err != nil {
+		if err := CheckURL(where+".token_url", rc.TokenURL, allowLoopback); err != nil {
 			return Credential{}, err
 		}
-		if rc.ClientID == "" {
-			return Credential{}, fmt.Errorf("%w: credential.client_id is required", ErrInvalid)
-		}
-		if rc.RefreshTokenFile == "" {
-			return Credential{}, fmt.Errorf("%w: credential.refresh_token_file is required", ErrInvalid)
-		}
 		if slices.Contains(rc.Scopes, "") {
-			return Credential{}, fmt.Errorf("%w: credential.scopes must not contain empty entries", ErrInvalid)
+			return Credential{}, fmt.Errorf("%w: %s.scopes must not contain empty entries", ErrInvalid, where)
+		}
+		if rc.CallbackPort < 0 || rc.CallbackPort > 65535 {
+			return Credential{}, fmt.Errorf("%w: %s.callback_port must be between 1 and 65535", ErrInvalid, where)
 		}
 		style := AuthStyle(rc.AuthStyle)
 		switch style {
@@ -226,7 +249,7 @@ func validateCredential(rc rawCredential, allowLoopback bool) (Credential, error
 			style = AuthStyleAuto
 		case AuthStyleAuto, AuthStyleHeader, AuthStyleParams:
 		default:
-			return Credential{}, fmt.Errorf("%w: credential.auth_style must be header, params or auto", ErrInvalid)
+			return Credential{}, fmt.Errorf("%w: %s.auth_style must be header, params or auto", ErrInvalid, where)
 		}
 		return Credential{Type: CredentialOAuth2Refresh, OAuth2: &OAuth2{
 			TokenURL:         rc.TokenURL,
@@ -236,47 +259,49 @@ func validateCredential(rc rawCredential, allowLoopback bool) (Credential, error
 			Scopes:           rc.Scopes,
 			AuthStyle:        style,
 			Issuer:           rc.Issuer,
+			CallbackPort:     rc.CallbackPort,
 		}}, nil
 
 	case CredentialStatic:
-		if err := rejectSet("static", map[string]bool{
+		if err := rejectSet(where, "static", map[string]bool{
 			"token_url": rc.TokenURL != "", "client_id": rc.ClientID != "",
 			"client_secret_file": rc.ClientSecretFile != "", "refresh_token_file": rc.RefreshTokenFile != "",
 			"scopes": rc.Scopes != nil, "auth_style": rc.AuthStyle != "", "issuer": rc.Issuer != "",
+			"callback_port": rc.CallbackPort != 0,
 		}); err != nil {
 			return Credential{}, err
 		}
 		if rc.ValueFile == "" {
-			return Credential{}, fmt.Errorf("%w: credential.value_file is required", ErrInvalid)
+			return Credential{}, fmt.Errorf("%w: %s.value_file is required", ErrInvalid, where)
 		}
 		s := Static{Header: rc.Header, ValueFile: rc.ValueFile, Format: rc.Format}
 		if s.Header == "" {
 			s.Header = DefaultStaticHeader
 		}
 		if !headerToken.MatchString(s.Header) {
-			return Credential{}, fmt.Errorf("%w: credential.header is not a valid header name", ErrInvalid)
+			return Credential{}, fmt.Errorf("%w: %s.header is not a valid header name", ErrInvalid, where)
 		}
 		if s.Format == "" {
 			s.Format = DefaultStaticFormat
 		}
 		if !strings.Contains(s.Format, ValuePlaceholder) {
-			return Credential{}, fmt.Errorf("%w: credential.format must contain %s", ErrInvalid, ValuePlaceholder)
+			return Credential{}, fmt.Errorf("%w: %s.format must contain %s", ErrInvalid, where, ValuePlaceholder)
 		}
 		if strings.ContainsFunc(s.Format, isControl) {
-			return Credential{}, fmt.Errorf("%w: credential.format must not contain control characters", ErrInvalid)
+			return Credential{}, fmt.Errorf("%w: %s.format must not contain control characters", ErrInvalid, where)
 		}
 		return Credential{Type: CredentialStatic, Static: &s}, nil
 
 	case "":
-		return Credential{}, fmt.Errorf("%w: credential.type is required", ErrInvalid)
+		return Credential{}, fmt.Errorf("%w: %s.type is required", ErrInvalid, where)
 	default:
-		return Credential{}, fmt.Errorf("%w: credential.type must be oauth2_refresh or static", ErrInvalid)
+		return Credential{}, fmt.Errorf("%w: %s.type must be oauth2_refresh or static", ErrInvalid, where)
 	}
 }
 
 // rejectSet returns an error naming the first (sorted) key that is set but
 // doesn't belong to credential type typ.
-func rejectSet(typ string, set map[string]bool) error {
+func rejectSet(where, typ string, set map[string]bool) error {
 	var bad []string
 	for k, v := range set {
 		if v {
@@ -287,76 +312,56 @@ func rejectSet(typ string, set map[string]bool) error {
 		return nil
 	}
 	slices.Sort(bad)
-	return fmt.Errorf("%w: credential.%s is not valid for type %s", ErrInvalid, bad[0], typ)
+	return fmt.Errorf("%w: %s.%s is not valid for type %s", ErrInvalid, where, bad[0], typ)
 }
 
-func validateRotation(rr rawRotation) (Rotation, error) {
-	if len(rr.AgeRecipients) == 0 {
-		if rr.StateFile != "" {
-			return Rotation{}, fmt.Errorf("%w: rotation.state_file requires rotation.age_recipients", ErrInvalid)
-		}
-		return Rotation{}, nil
-	}
-	if rr.StateFile == "" {
-		return Rotation{}, fmt.Errorf("%w: rotation.age_recipients requires rotation.state_file", ErrInvalid)
-	}
-	if !filepath.IsAbs(rr.StateFile) {
-		return Rotation{}, fmt.Errorf("%w: rotation.state_file must be an absolute path", ErrInvalid)
-	}
-	rot := Rotation{StateFile: rr.StateFile}
-	for i, s := range rr.AgeRecipients {
-		// One recipient per entry: a newline would let one entry smuggle in
-		// several lines (or a comment) to the line-oriented parser.
-		if s == "" || strings.ContainsAny(s, "\r\n#") {
-			return Rotation{}, fmt.Errorf("%w: rotation.age_recipients[%d] must be a single age1pq1 recipient", ErrInvalid, i)
-		}
-		recs, err := age.ParsePostQuantumRecipients(strings.NewReader(s))
-		if err != nil {
-			if strings.HasPrefix(s, "age1") && !strings.HasPrefix(s, "age1pq1") {
-				return Rotation{}, fmt.Errorf("%w: rotation.age_recipients[%d] is a legacy X25519 key; generate a post-quantum key with age-keygen (v1.4+ defaults to -pq) and use its age1pq1 recipient",
-					ErrLegacyRecipient, i)
-			}
-			return Rotation{}, fmt.Errorf("%w: rotation.age_recipients[%d]: %v", ErrInvalid, i, err)
-		}
-		rot.AgeRecipients = append(rot.AgeRecipients, s)
-		rot.Recipients = append(rot.Recipients, recs...)
-	}
-	return rot, nil
-}
-
-func validateRoutes(rrs []rawRoute, allowLoopback bool) ([]Route, error) {
+// validateRoutes checks one provider's routes; where is the provider's key
+// path. Prefixes must not overlap each other, the reserved paths, or any
+// route of the providers validated before (prev).
+func validateRoutes(where string, rrs []rawRoute, prev []Provider, allowLoopback bool) ([]Route, error) {
 	if len(rrs) == 0 {
-		return nil, fmt.Errorf("%w: at least one route is required", ErrInvalid)
+		return nil, fmt.Errorf("%w: %s needs at least one route", ErrInvalid, where)
 	}
 	routes := make([]Route, 0, len(rrs))
 	for i, rr := range rrs {
-		where := fmt.Sprintf("routes[%d]", i)
+		at := fmt.Sprintf("%s.routes[%d]", where, i)
 		if !prefixPattern.MatchString(rr.Prefix) || path.Clean(rr.Prefix) != rr.Prefix {
-			return nil, fmt.Errorf("%w: %s.prefix must be an absolute, clean path like /gmail with no trailing slash", ErrInvalid, where)
+			return nil, fmt.Errorf("%w: %s.prefix must be an absolute, clean path like /gmail with no trailing slash", ErrInvalid, at)
 		}
 		for _, seg := range strings.Split(rr.Prefix[1:], "/") {
 			if seg == "." || seg == ".." {
-				return nil, fmt.Errorf("%w: %s.prefix must not contain dot segments", ErrInvalid, where)
+				return nil, fmt.Errorf("%w: %s.prefix must not contain dot segments", ErrInvalid, at)
 			}
 		}
 		for _, reserved := range ReservedPaths {
 			if overlaps(rr.Prefix, reserved) {
-				return nil, fmt.Errorf("%w: %s.prefix %s shadows %s", ErrRouteConflict, where, rr.Prefix, reserved)
+				return nil, fmt.Errorf("%w: %s.prefix %s shadows %s", ErrRouteConflict, at, rr.Prefix, reserved)
 			}
 		}
-		for j, prev := range routes {
-			if overlaps(rr.Prefix, prev.Prefix) {
-				return nil, fmt.Errorf("%w: %s.prefix %s overlaps routes[%d].prefix %s", ErrRouteConflict, where, rr.Prefix, j, prev.Prefix)
+		for _, other := range prev {
+			for _, r := range other.Routes {
+				if overlaps(rr.Prefix, r.Prefix) {
+					return nil, fmt.Errorf("%w: %s.prefix %s overlaps a route of provider %s (%s)", ErrRouteConflict, at, rr.Prefix, other.Name, r.Prefix)
+				}
 			}
 		}
-		if err := CheckURL(where+".upstream", rr.Upstream, allowLoopback); err != nil {
+		for j, r := range routes {
+			if overlaps(rr.Prefix, r.Prefix) {
+				return nil, fmt.Errorf("%w: %s.prefix %s overlaps %s.routes[%d].prefix %s", ErrRouteConflict, at, rr.Prefix, where, j, r.Prefix)
+			}
+		}
+		if err := CheckURL(at+".upstream", rr.Upstream, allowLoopback); err != nil {
 			return nil, err
 		}
-		methods, err := validateMethods(where, rr.AllowMethods)
+		methods, err := validateMethods(at, rr.AllowMethods)
 		if err != nil {
 			return nil, err
 		}
-		tools, err := validateTools(where, rr.AllowTools, rr.AllowAllTools)
+		allow, err := validateTools(at+".allow_tools", rr.AllowTools)
+		if err != nil {
+			return nil, err
+		}
+		deny, err := validateTools(at+".deny_tools", rr.DenyTools)
 		if err != nil {
 			return nil, err
 		}
@@ -364,8 +369,8 @@ func validateRoutes(rrs []rawRoute, allowLoopback bool) ([]Route, error) {
 			Prefix:               rr.Prefix,
 			Upstream:             rr.Upstream,
 			AllowMethods:         methods,
-			AllowTools:           tools,
-			AllowAllTools:        rr.AllowAllTools,
+			AllowTools:           allow,
+			DenyTools:            deny,
 			AllowClientResponses: rr.AllowClientResponses,
 			AllowGetStream:       rr.AllowGetStream,
 		})
@@ -394,27 +399,20 @@ func validateMethods(where string, ms []string) ([]string, error) {
 	return ms, nil
 }
 
-// validateTools enforces the "*" gate: "*" must be the only entry and
-// requires allow_all_tools, and allow_all_tools requires exactly ["*"].
-func validateTools(where string, ts []string, allowAll bool) ([]string, error) {
-	hasStar := slices.Contains(ts, "*")
-	switch {
-	case hasStar && !allowAll:
-		return nil, fmt.Errorf("%w (%s)", ErrWildcardTools, where)
-	case allowAll && (len(ts) != 1 || !hasStar):
-		return nil, fmt.Errorf(`%w: %s.allow_all_tools requires allow_tools: ["*"]`, ErrInvalid, where)
-	case allowAll:
-		return ts, nil
-	}
+// validateTools checks a list of exact tool names (allow_tools or
+// deny_tools; key names it in errors): entries must be non-empty, unique and
+// not "*". An absent list stays nil and an explicit empty one stays empty,
+// because for allow_tools the two mean "every tool" and "no tool".
+func validateTools(key string, ts []string) ([]string, error) {
 	seen := make(map[string]bool, len(ts))
 	for _, t := range ts {
+		if t == "*" {
+			return nil, fmt.Errorf("%w: %s lists exact tool names; omit allow_tools to allow every tool", ErrInvalid, key)
+		}
 		if t == "" || seen[t] {
-			return nil, fmt.Errorf("%w: %s.allow_tools entries must be non-empty and unique", ErrInvalid, where)
+			return nil, fmt.Errorf("%w: %s entries must be non-empty and unique", ErrInvalid, key)
 		}
 		seen[t] = true
-	}
-	if ts == nil {
-		ts = []string{}
 	}
 	return ts, nil
 }

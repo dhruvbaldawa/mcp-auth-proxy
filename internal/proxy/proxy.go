@@ -1,9 +1,10 @@
-// ABOUTME: Builds the proxy's http.Handler from config by composing small
+// ABOUTME: Builds the proxy's http.Handler for N providers by composing small
 // ABOUTME: middlewares, health endpoints and one reverse proxy per route.
 
 // Package proxy is the inbound HTTP side of mcp-auth-proxy. New composes
-// recover, request logging, a concurrency cap, bearer auth, exact route
-// matching, an HTTP method gate, a header gate and a body cap in front of one
+// recover, request logging, a concurrency cap, bearer auth (which identifies
+// the caller's provider), exact route matching, a provider check, an HTTP
+// method gate, a header gate and a body cap in front of one
 // httputil.ReverseProxy per route. The reverse proxy builds the outbound
 // request from an allowlist (S3), and its transport is wrapped by a decorator
 // that injects the upstream credential only for the route's own origin (S5)
@@ -23,6 +24,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -45,12 +47,21 @@ const (
 // latest rotated token was persisted, for /readyz.
 type RotationState func() (rotated, persisted bool)
 
-// Deps are the proxy's I/O edges; zero values get defaults.
-type Deps struct {
-	// Credential is applied to every upstream request. Required.
+// Provider is one provider as the proxy serves it: its routes, the inbound
+// token that authorizes them (and nothing else, S10), the credential injected
+// upstream and its rotation state.
+type Provider struct {
+	Config config.Provider
+	// InboundToken is the bearer callers present for this provider's routes.
+	InboundToken string
+	// Credential is applied to every upstream request of this provider. Required.
 	Credential credential.Source
 	// Rotation feeds /readyz; nil reports rotated=false, persisted=false.
 	Rotation RotationState
+}
+
+// Deps are the proxy's I/O edges; zero values get defaults.
+type Deps struct {
 	// Transport sends upstream requests; nil means NewUpstreamTransport().
 	Transport http.RoundTripper
 	// Observer receives request and upstream events; nil means obs.Nop.
@@ -63,24 +74,15 @@ type Deps struct {
 	MaxConcurrent int
 }
 
-// New returns the handler for cfg. inboundToken is the bearer callers must
-// present. It fails when a static credential header is one the proxy forwards
-// or controls, since injecting it would override caller or framing headers.
-func New(cfg config.Config, inboundToken string, d Deps) (http.Handler, error) {
-	if d.Credential == nil {
-		return nil, errors.New("proxy: Deps.Credential is required")
+// New returns the handler serving providers. It fails when a provider lacks a
+// credential or inbound token, when two providers share an inbound token, or
+// when a static credential header is one the proxy forwards or controls,
+// since injecting it would override caller or framing headers.
+func New(providers []Provider, d Deps) (http.Handler, error) {
+	if len(providers) == 0 {
+		return nil, errors.New("proxy: no providers")
 	}
-	if inboundToken == "" {
-		return nil, errors.New("proxy: inbound token is empty")
-	}
-	if cfg.Credential.Type == config.CredentialStatic {
-		if h := http.CanonicalHeaderKey(cfg.Credential.Static.Header); reservedHeaders[h] {
-			return nil, fmt.Errorf("proxy: credential.header %q is a header the proxy forwards or controls", h)
-		}
-	}
-	if d.Rotation == nil {
-		d.Rotation = func() (bool, bool) { return false, false }
-	}
+	providers = slices.Clone(providers) // defaults below must not touch the caller's slice
 	if d.Transport == nil {
 		d.Transport = NewUpstreamTransport()
 	}
@@ -97,25 +99,47 @@ func New(cfg config.Config, inboundToken string, d Deps) (http.Handler, error) {
 		d.MaxConcurrent = DefaultMaxConcurrent
 	}
 
-	routes := make(map[string]http.Handler, 2*len(cfg.Routes))
-	for _, rt := range cfg.Routes {
-		up, err := url.Parse(rt.Upstream)
-		if err != nil {
-			return nil, fmt.Errorf("proxy: route %s: upstream: %w", rt.Prefix, err)
+	tokens := make(map[[sha256.Size]byte]string, len(providers))
+	routes := map[string]http.Handler{}
+	for i, p := range providers {
+		name := p.Config.Name
+		switch {
+		case p.Credential == nil:
+			return nil, fmt.Errorf("proxy: provider %s: credential is required", name)
+		case p.InboundToken == "":
+			return nil, fmt.Errorf("proxy: provider %s: inbound token is empty", name)
 		}
-		h := chain(newReverseProxy(rt, up, d),
-			gateMethod(rt.AllowGetStream),
-			gateHeaders,
-			capBody,
-		)
-		h = routed(rt.Prefix, d.Observer, h)
-		routes[rt.Prefix] = h
-		routes[rt.Prefix+"/"] = h
+		digest := sha256.Sum256([]byte(p.InboundToken))
+		if other, dup := tokens[digest]; dup {
+			return nil, fmt.Errorf("proxy: providers %s and %s share an inbound token", other, name)
+		}
+		tokens[digest] = name
+		if c := p.Config.Credential; c.Type == config.CredentialStatic {
+			if h := http.CanonicalHeaderKey(c.Static.Header); reservedHeaders[h] {
+				return nil, fmt.Errorf("proxy: provider %s: credential.header %q is a header the proxy forwards or controls", name, h)
+			}
+		}
+		if p.Rotation == nil {
+			providers[i].Rotation = func() (bool, bool) { return false, false }
+		}
+		for _, rt := range p.Config.Routes {
+			up, err := url.Parse(rt.Upstream)
+			if err != nil {
+				return nil, fmt.Errorf("proxy: route %s: upstream: %w", rt.Prefix, err)
+			}
+			h := chain(newReverseProxy(rt, up, p.Credential, d),
+				gateMethod(rt.AllowGetStream),
+				gateHeaders,
+				capBody,
+			)
+			h = requireProvider(name, routed(rt.Prefix, d.Observer, h))
+			routes[rt.Prefix] = h
+			routes[rt.Prefix+"/"] = h
+		}
 	}
-	want := sha256.Sum256([]byte(inboundToken))
-	proxied := chain(dispatch(routes), requireBearer(want), limit(d.MaxConcurrent))
+	proxied := chain(dispatch(routes), authenticate(tokens), limit(d.MaxConcurrent))
 
-	ready := readyz(d.Credential, d.Rotation)
+	ready := readyz(providers)
 	// An exact switch, not http.ServeMux: the mux would answer unclean paths
 	// such as /mcp// with its own redirect.
 	top := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -172,19 +196,31 @@ func healthz(w http.ResponseWriter, _ *http.Request) {
 	_, _ = io.WriteString(w, "ok\n")
 }
 
-// readyz is 200 only while the credential is ready, else 503, with a JSON
-// body {ready, rotated, persisted}.
-func readyz(cred credential.Source, rot RotationState) http.Handler {
+// providerHealth is one provider's entry in the /readyz body.
+type providerHealth struct {
+	Ready     bool `json:"ready"`
+	Rotated   bool `json:"rotated"`
+	Persisted bool `json:"persisted"`
+}
+
+// readyz is 200 only while every provider's credential is ready, else 503,
+// with a JSON body {ready, providers: {name: {ready, rotated, persisted}}}.
+func readyz(providers []Provider) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		rotated, persisted := rot()
-		ready := cred.Ready()
+		all := true
+		each := make(map[string]providerHealth, len(providers))
+		for _, p := range providers {
+			rotated, persisted := p.Rotation()
+			ready := p.Credential.Ready()
+			all = all && ready
+			each[p.Config.Name] = providerHealth{ready, rotated, persisted}
+		}
 		body, _ := json.Marshal(struct {
-			Ready     bool `json:"ready"`
-			Rotated   bool `json:"rotated"`
-			Persisted bool `json:"persisted"`
-		}{ready, rotated, persisted})
+			Ready     bool                      `json:"ready"`
+			Providers map[string]providerHealth `json:"providers"`
+		}{all, each})
 		w.Header().Set("Content-Type", "application/json")
-		if !ready {
+		if !all {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 		_, _ = w.Write(append(body, '\n'))
@@ -240,6 +276,8 @@ func (f failure) write(w http.ResponseWriter, r *http.Request) {
 // fill it through the request context; one request touches it from one
 // goroutine at a time (the handler, then the transport it waits on).
 type record struct {
+	// provider is the provider whose inbound token the caller presented.
+	provider string
 	route    string
 	decision string
 	status   int

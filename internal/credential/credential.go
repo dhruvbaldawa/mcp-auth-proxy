@@ -1,5 +1,5 @@
 // ABOUTME: The credential Source abstraction, its error classes, the hardened
-// ABOUTME: token HTTP client, and New, which builds a Source from config and secrets.
+// ABOUTME: token HTTP client, and New, which builds a provider's Source from config and secrets.
 
 // Package credential obtains the upstream credential and applies it to
 // outbound requests. A static source formats a fixed header; an oauth2
@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/config"
-	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/envelope"
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/obs"
 )
 
@@ -117,36 +116,16 @@ type Deps struct {
 	Logger *slog.Logger
 }
 
-// New builds the Source cfg describes from the loaded secrets. For oauth2, the
-// refresh_token_file content is parsed as a raw token or a v1 envelope, and an
-// envelope must be bound to cfg (envelope.CheckBinding).
-func New(cfg config.Config, sec config.Secrets, d Deps) (Source, error) {
-	switch cfg.Credential.Type {
+// New builds the Source c describes from the provider's loaded secrets. For
+// oauth2, refreshToken is the token the provider starts from (see
+// rotation.Load); it is ignored for static credentials.
+func New(c config.Credential, sec config.ProviderSecrets, refreshToken string, d Deps) (Source, error) {
+	switch c.Type {
 	case config.CredentialStatic:
-		return NewStatic(*cfg.Credential.Static, sec.StaticValue), nil
+		return NewStatic(*c.Static, sec.StaticValue), nil
 	case config.CredentialOAuth2Refresh:
-		rt, err := LoadRefreshToken(cfg, sec)
-		if err != nil {
-			return nil, err
-		}
-		return NewOAuth2(*cfg.Credential.OAuth2, sec.ClientSecret, rt.Token, d), nil
+		return NewOAuth2(*c.OAuth2, sec.ClientSecret, refreshToken, d), nil
 	default:
 		return nil, fmt.Errorf("%w: unknown credential type", config.ErrInvalid)
 	}
-}
-
-// LoadRefreshToken parses the refresh_token_file content as a raw token or a
-// v1 envelope; an envelope must be bound to cfg (envelope.CheckBinding).
-// Callers that need the envelope's seq (rotation) use it before NewOAuth2.
-func LoadRefreshToken(cfg config.Config, sec config.Secrets) (envelope.RefreshToken, error) {
-	rt, err := envelope.ParseRefreshTokenFile([]byte(sec.RefreshTokenFile))
-	if err != nil {
-		return envelope.RefreshToken{}, fmt.Errorf("credential.refresh_token_file: %w", err)
-	}
-	if rt.Envelope != nil {
-		if err := envelope.CheckBinding(*rt.Envelope, cfg); err != nil {
-			return envelope.RefreshToken{}, fmt.Errorf("credential.refresh_token_file: %w", err)
-		}
-	}
-	return rt, nil
 }

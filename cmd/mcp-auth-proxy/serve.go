@@ -1,5 +1,5 @@
-// ABOUTME: Wiring for the serve subcommand: config, secrets, credential with
-// ABOUTME: rotation, the proxy handler and server, and graceful shutdown.
+// ABOUTME: Wiring for the serve subcommand: config, secrets, one credential with
+// ABOUTME: encrypted state per provider, the proxy handler and server, graceful shutdown.
 
 package main
 
@@ -90,9 +90,9 @@ func serveUsageError(stderr io.Writer, msg string) int {
 	return exitUsage
 }
 
-// buildServer loads config and secrets, builds the credential (attempting a
-// startup mint, which may fail without stopping startup: /readyz reports it),
-// the proxy handler and the server, and opens the listener.
+// buildServer loads config and secrets, builds each provider's credential
+// (attempting a startup mint, which may fail without stopping startup:
+// /readyz reports it), the proxy handler and the server, and opens the listener.
 func buildServer(ctx context.Context, cfgPath string, log *slog.Logger, d serveDeps) (*http.Server, net.Listener, error) {
 	data, err := d.readFile(cfgPath)
 	if err != nil {
@@ -106,20 +106,20 @@ func buildServer(ctx context.Context, cfgPath string, log *slog.Logger, d serveD
 	if err != nil {
 		return nil, nil, err
 	}
-	cred, rot, err := buildCredential(cfg, sec, log, d.tokenClient)
-	if err != nil {
-		return nil, nil, err
+	providers := make([]proxy.Provider, 0, len(cfg.Providers))
+	for _, p := range cfg.Providers {
+		plog := log.With("provider", p.Name)
+		pp, err := buildProvider(cfg, p, sec, plog, d)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := pp.Credential.Mint(ctx); err != nil {
+			// Refresh errors carry only their class.
+			plog.Warn("startup mint failed; /readyz reports not ready", "error", err.Error())
+		}
+		providers = append(providers, pp)
 	}
-	if err := cred.Mint(ctx); err != nil {
-		// Refresh errors carry only their class.
-		log.Warn("startup mint failed; /readyz reports not ready", "error", err.Error())
-	}
-	h, err := proxy.New(cfg, sec.InboundToken, proxy.Deps{
-		Credential: cred,
-		Rotation:   rot,
-		Transport:  d.transport,
-		Logger:     log,
-	})
+	h, err := proxy.New(providers, proxy.Deps{Transport: d.transport, Logger: log})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -130,33 +130,49 @@ func buildServer(ctx context.Context, cfgPath string, log *slog.Logger, d serveD
 	return proxy.NewServer(cfg.Listen, h, log), ln, nil
 }
 
-// buildCredential returns the credential source and its rotation state. For
-// oauth2 the rotation handler starts from the startup envelope's seq, so seq
-// keeps increasing across restarts that load the previous state file.
-func buildCredential(cfg config.Config, sec config.Secrets, log *slog.Logger, client *http.Client) (credential.Source, proxy.RotationState, error) {
-	if cfg.Credential.Type != config.CredentialOAuth2Refresh {
-		src, err := credential.New(cfg, sec, credential.Deps{Logger: log})
-		return src, nil, err
+// buildProvider returns provider p's credential source, inbound token and
+// rotation state. An oauth2 provider starts from its decrypted state file, or
+// the optional seed when there is none (rotation.Load), and its rotation
+// handler seals to the identity's recipient starting from that envelope's
+// seq, so seq keeps increasing across restarts.
+func buildProvider(cfg config.Config, p config.Provider, sec config.Secrets, log *slog.Logger, d serveDeps) (proxy.Provider, error) {
+	ps := sec.Providers[p.Name]
+	pp := proxy.Provider{Config: p, InboundToken: ps.InboundToken}
+	if p.Credential.Type != config.CredentialOAuth2Refresh {
+		src, err := credential.New(p.Credential, ps, "", credential.Deps{Logger: log})
+		pp.Credential = src
+		return pp, err
 	}
-	rt, err := credential.LoadRefreshToken(cfg, sec)
+	switch {
+	case p.Credential.OAuth2.ClientID == "":
+		return proxy.Provider{}, fmt.Errorf("provider %s: credential.client_id is empty; run consent --register and set it", p.Name)
+	case sec.Identity == nil:
+		return proxy.Provider{}, fmt.Errorf("provider %s: no age identity loaded", p.Name)
+	}
+	stateFile := cfg.StatePath(p.Name)
+	rt, err := rotation.Load(p, sec.Identity, stateFile, d.readFile)
 	if err != nil {
-		return nil, nil, err
+		return proxy.Provider{}, err
 	}
 	var seq uint64
 	if rt.Envelope != nil {
 		seq = rt.Envelope.Seq
 	}
-	rot := rotation.New(cfg, rotation.Deps{Logger: log, Seq: seq})
-	src := credential.NewOAuth2(*cfg.Credential.OAuth2, sec.ClientSecret, rt.Token, credential.Deps{
-		Client:   client,
+	rot := rotation.New(p, sec.Identity.Recipient(), stateFile, rotation.Deps{Logger: log, Seq: seq})
+	src, err := credential.New(p.Credential, ps, rt.Token, credential.Deps{
+		Client:   d.tokenClient,
 		OnRotate: rot.OnRotate,
 		Logger:   log,
 	})
-	state := func() (bool, bool) {
+	if err != nil {
+		return proxy.Provider{}, err
+	}
+	pp.Credential = src
+	pp.Rotation = func() (bool, bool) {
 		s := rot.State()
 		return s.Rotated, s.Persisted
 	}
-	return src, state, nil
+	return pp, nil
 }
 
 // serveUntilDone serves on ln until ctx is cancelled or serving fails. On

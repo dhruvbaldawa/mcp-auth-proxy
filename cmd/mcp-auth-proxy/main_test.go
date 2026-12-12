@@ -20,7 +20,7 @@ func TestRunExitCodes(t *testing.T) {
 		{"unknown subcommand", []string{"bogus"}, exitUsage, []string{`unknown subcommand "bogus"`, "Usage:"}},
 		{"help", []string{"-h"}, exitOK, []string{"Usage:"}},
 		{"serve without flags", []string{"serve"}, exitUsage, []string{"--config is required"}},
-		{"consent without flags", []string{"consent"}, exitUsage, []string{"--instance is required"}},
+		{"consent without flags", []string{"consent"}, exitUsage, []string{"--config is required"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
