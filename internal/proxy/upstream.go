@@ -84,9 +84,10 @@ func (e *upstreamError) Error() string { return "proxy: " + e.f.decision }
 
 // newReverseProxy returns the proxy for one route. Rewrite sends every request
 // to exactly up (no path suffix, no query, Host = up's host) with only the
-// allowlisted headers and the proxy's User-Agent; ModifyResponse turns
-// redirects and encoded bodies into 502s and strips every response header
-// outside the allowlist; ErrorHandler writes the fixed 502 body and logs a
+// allowlisted headers and the proxy's User-Agent; ModifyResponse
+// (filterResponse) turns redirects and unsupported encodings or types into
+// 502s, strips every response header outside the allowlist and filters and
+// scans the body; ErrorHandler writes the fixed 502 body and logs a
 // transport failure's class. Streams flush on every write. cred is the
 // route's provider credential.
 func newReverseProxy(rt config.Route, up *url.URL, cred credential.Source, d Deps) http.Handler {
@@ -108,7 +109,7 @@ func newReverseProxy(rt config.Route, up *url.URL, cred credential.Source, d Dep
 			now:    d.Now,
 		},
 		FlushInterval:  -1,
-		ModifyResponse: filterResponse,
+		ModifyResponse: filterResponse(rt, &reflectionGuard{cred: cred}, d.StreamIdle), //nolint:bodyclose // builds the ModifyResponse hook; ReverseProxy owns and closes res.Body.
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			f := failUpstream
 			if ue, ok := errors.AsType[*upstreamError](err); ok {
@@ -164,31 +165,39 @@ func upstreamErrorClass(err error) string {
 	}
 }
 
-// filterResponse rejects redirects (S5) and non-identity Content-Encoding
-// (S4), keeps only the allowlisted response headers (each at most once), and
-// drops trailers.
-func filterResponse(res *http.Response) error {
-	if res.StatusCode >= 300 && res.StatusCode < 400 {
-		return &upstreamError{failRedirect}
-	}
-	if ce := res.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
-		return &upstreamError{failEncoding}
-	}
-	h := http.Header{}
-	for _, name := range forwardedResponseHeaders {
-		switch v := res.Header.Values(name); len(v) {
-		case 0:
-		case 1:
-			h.Set(name, v[0])
-		default:
-			return &upstreamError{failRespHeader}
+// filterResponse returns route rt's ModifyResponse. It rejects redirects (S5)
+// and any Content-Encoding other than identity or gzip (S4), keeps only the
+// allowlisted response headers (each at most once), drops trailers, and hands
+// the body to transformBody for the type, size, idle, tools/list and
+// reflection rules.
+func filterResponse(rt config.Route, guard *reflectionGuard, idle time.Duration) func(*http.Response) error {
+	return func(res *http.Response) error {
+		if res.StatusCode >= 300 && res.StatusCode < 400 {
+			return &upstreamError{failRedirect}
 		}
+		gz, err := gzipped(res.Header.Values("Content-Encoding"))
+		if err != nil {
+			return err
+		}
+		h := http.Header{}
+		for _, name := range forwardedResponseHeaders {
+			switch v := res.Header.Values(name); len(v) {
+			case 0:
+			case 1:
+				h.Set(name, v[0])
+			default:
+				return &upstreamError{failRespHeader}
+			}
+		}
+		res.Header = h
+		res.Trailer = nil
+		res.Body = &trailerDropper{ReadCloser: res.Body, res: res}
+		if err := transformBody(res, rt, guard, idle, gz); err != nil {
+			return err
+		}
+		recordFrom(res.Request.Context()).decision = decisionForwarded
+		return nil
 	}
-	res.Header = h
-	res.Trailer = nil
-	res.Body = &trailerDropper{ReadCloser: res.Body, res: res}
-	recordFrom(res.Request.Context()).decision = decisionForwarded
-	return nil
 }
 
 // trailerDropper clears res.Trailer once the body is drained: the transport

@@ -173,6 +173,7 @@ var htmlEscaped = strings.NewReplacer(
 func TestReflects(t *testing.T) {
 	const tok = "ya29.a0/b+c<d>&e"
 	needles := []string{"", "short-unrelated", tok}
+	r := NewReflector(needles)
 	for _, body := range []string{
 		`{"echo":"` + tok + `"}`,
 		`{"echo":"` + htmlEscaped(`ya29.a0/b+c<d>&e`) + `"}`,
@@ -180,21 +181,37 @@ func TestReflects(t *testing.T) {
 		`{"echo":"` + htmlEscaped(`ya29.a0\/b+c<d>&e`) + `"}`,
 		"data: Bearer " + tok + "\n\n",
 	} {
-		if !Reflects([]byte(body), needles) {
-			t.Errorf("Reflects missed %s", body)
+		if !r.Reflected([]byte(body)) {
+			t.Errorf("Reflected missed %s", body)
 		}
 	}
 	// A needle with a quote and a backslash is found only in its escaped form.
-	quoted := []string{`sk"q\z`}
-	if body := `{"echo":"sk\"q\\z"}`; !Reflects([]byte(body), quoted) {
-		t.Errorf("Reflects missed %s", body)
+	if body := `{"echo":"sk\"q\\z"}`; !NewReflector([]string{`sk"q\z`}).Reflected([]byte(body)) {
+		t.Errorf("Reflected missed %s", body)
 	}
 	for _, body := range []string{``, `{}`, `{"echo":"ya29.a0/b+c<d>"}`} {
-		if Reflects([]byte(body), needles) {
-			t.Errorf("Reflects flagged %s", body)
+		if r.Reflected([]byte(body)) {
+			t.Errorf("Reflected flagged %s", body)
 		}
 	}
-	if Reflects([]byte("anything"), []string{""}) {
+	if NewReflector([]string{""}).Reflected([]byte("anything")) {
 		t.Error("an empty needle must never match")
+	}
+}
+
+func TestReflectorFor(t *testing.T) {
+	needles := []string{"a-token", "r-token"}
+	r := NewReflector(needles)
+	needles[0] = "mutated" // the reflector keeps its own copy
+	if !r.For([]string{"a-token", "r-token"}) {
+		t.Error("For rejected the needle set the reflector was built from")
+	}
+	for _, other := range [][]string{nil, {"a-token"}, {"a-token", "rotated"}, {"r-token", "a-token"}} {
+		if r.For(other) {
+			t.Errorf("For accepted %q", other)
+		}
+	}
+	if r.Reflected([]byte("mutated")) || !r.Reflected([]byte("a-token")) {
+		t.Error("mutating the caller's slice changed what the reflector scans for")
 	}
 }

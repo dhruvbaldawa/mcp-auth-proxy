@@ -636,18 +636,39 @@ func TestRepeatedResponseHeaderBecomes502(t *testing.T) {
 	wantFailure(t, res, body, http.StatusBadGateway, failRespHeader)
 }
 
+// TestEncodedResponseBecomes502: an encoding the proxy can't decode, or more
+// than one, gets 502, and so does a body that claims gzip but isn't. The
+// caller's Accept-Encoding never reaches the upstream.
 func TestEncodedResponseBecomes502(t *testing.T) {
-	up := newUpstream(t, func(_ int, w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Accept-Encoding") != "" {
-			t.Error("Accept-Encoding reached the upstream")
-		}
-		w.Header().Set("Content-Encoding", "gzip")
-		_, _ = io.WriteString(w, "\x1f\x8b not really gzip")
-	})
-	cfg := staticConfig(up.url(), "")
-	hn := newHarness(t, cfg, static(cfg), nil)
-	res, body := hn.post(func(r *http.Request) { r.Header.Set("Accept-Encoding", "gzip") })
-	wantFailure(t, res, body, http.StatusBadGateway, failEncoding)
+	for name, tc := range map[string]struct {
+		encodings []string
+		body      string
+		want      failure
+	}{
+		"br":             {[]string{"br"}, "not really br", failEncoding},
+		"deflate":        {[]string{"deflate"}, "x", failEncoding},
+		"gzip twice":     {[]string{"gzip", "gzip"}, "x", failEncoding},
+		"gzip, br":       {[]string{"gzip, br"}, "x", failEncoding},
+		"gzip not gzip":  {[]string{"gzip"}, "\x1f\x8b not really gzip", failUpstream},
+		"gzip truncated": {[]string{"gzip"}, string(gzipBytes(t, `{"jsonrpc":"2.0","id":1,"result":{}}`)[:20]), failUpstream},
+	} {
+		t.Run(name, func(t *testing.T) {
+			up := newUpstream(t, func(_ int, w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Accept-Encoding") != "" {
+					t.Error("Accept-Encoding reached the upstream")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				for _, e := range tc.encodings {
+					w.Header().Add("Content-Encoding", e)
+				}
+				_, _ = io.WriteString(w, tc.body)
+			})
+			cfg := staticConfig(up.url(), "")
+			hn := newHarness(t, cfg, static(cfg), nil)
+			res, body := hn.post(func(r *http.Request) { r.Header.Set("Accept-Encoding", "gzip") })
+			wantFailure(t, res, body, http.StatusBadGateway, tc.want)
+		})
+	}
 }
 
 func TestEarlyHintsNotRelayed(t *testing.T) {
@@ -1178,34 +1199,51 @@ func TestUpstreamErrorClass(t *testing.T) {
 	}
 }
 
-// TestUpstreamBodyBreaksMidStream: once headers are out, a broken upstream
-// body aborts the caller's connection. The caller gets the bytes sent so far
-// and no fixed error appended; ReverseProxy's ErrorLog line goes through the
-// logger; the request is logged as aborted.
-func TestUpstreamBodyBreaksMidStream(t *testing.T) {
-	up := newUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
+// breakAfter writes the headers and first, flushes, then drops the
+// connection mid-body.
+func breakAfter(contentType, first string) func(int, http.ResponseWriter, *http.Request) {
+	return func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Content-Length", "100")
-		_, _ = io.WriteString(w, `{"jsonrpc":`)
+		_, _ = io.WriteString(w, first)
 		http.NewResponseController(w).Flush()
 		conn, _, err := http.NewResponseController(w).Hijack()
 		if err == nil {
 			_ = conn.Close()
 		}
+	}
+}
+
+// TestUpstreamBodyBreaks: a JSON reply is read whole before anything is
+// relayed, so a body that breaks part-way gets the fixed 502. An SSE stream
+// relays events as they arrive, so once headers are out a broken body aborts
+// the caller's connection: the caller gets the events sent so far and no
+// fixed error appended, ReverseProxy's ErrorLog line goes through the logger,
+// and the request is logged with the upstream failure.
+func TestUpstreamBodyBreaks(t *testing.T) {
+	t.Run("JSON", func(t *testing.T) {
+		up := newUpstream(t, breakAfter("application/json", `{"jsonrpc":`))
+		cfg := staticConfig(up.url(), "")
+		hn := newHarness(t, cfg, static(cfg), nil)
+		res, body := hn.post(nil)
+		wantFailure(t, res, body, http.StatusBadGateway, failUpstream)
 	})
-	cfg := staticConfig(up.url(), "")
-	hn := newHarness(t, cfg, static(cfg), nil)
-	got, err := hn.rawPost()
-	if err == nil || got != `{"jsonrpc":` {
-		t.Fatalf("caller read %q, err %v; want the partial body and an error", got, err)
-	}
-	out := hn.h.Output()
-	if !strings.Contains(out, `"level":"ERROR","msg":"httputil: ReverseProxy read error during body copy`) {
-		t.Fatalf("ReverseProxy's error log did not reach the logger:\n%s", out)
-	}
-	if !strings.Contains(out, `"decision":"aborted"`) {
-		t.Fatalf("request not logged as aborted:\n%s", out)
-	}
+	t.Run("SSE", func(t *testing.T) {
+		up := newUpstream(t, breakAfter("text/event-stream", "data: {\"n\":1}\n\ndata: {\"n\""))
+		cfg := staticConfig(up.url(), "")
+		hn := newHarness(t, cfg, static(cfg), nil)
+		got, err := hn.rawPost()
+		if err == nil || got != "data: {\"n\":1}\n\n" {
+			t.Fatalf("caller read %q, err %v; want the first event and an error", got, err)
+		}
+		out := hn.h.Output()
+		if !strings.Contains(out, `"level":"ERROR","msg":"httputil: ReverseProxy read error during body copy`) {
+			t.Fatalf("ReverseProxy's error log did not reach the logger:\n%s", out)
+		}
+		if !strings.Contains(out, `"decision":"upstream_error","status":200`) {
+			t.Fatalf("request not logged as a cut stream:\n%s", out)
+		}
+	})
 }
 
 // panicBody returns data once, then panics on the next Read.
@@ -1216,23 +1254,25 @@ func (b *panicBody) Read(p []byte) (int, error) {
 		panic("boom: " + fakePanicValue)
 	}
 	b.done = true
-	return copy(p, `{"jsonrpc":`), nil
+	return copy(p, ": keep-alive\n"), nil
 }
 
 func (*panicBody) Close() error { return nil }
 
-// TestPanicAfterHeadersDropsConnection: a panic once the status is out can't
-// become the fixed 500, so the connection is dropped and the line says panic.
+// TestPanicAfterHeadersDropsConnection: a panic once the status is out (here
+// in the SSE transform's goroutine, which recoverPanics can't see) can't
+// become the fixed 500, so the connection is dropped, the process survives
+// and the line says panic.
 func TestPanicAfterHeadersDropsConnection(t *testing.T) {
 	cfg := staticConfig("https://mcp.example/mcp", "")
 	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
 			Body: &panicBody{}, ContentLength: -1, Request: r}, nil
 	})
 	hn := newHarness(t, cfg, static(cfg), func(d *Deps) { d.Transport = tr })
 	got, err := hn.rawPost()
-	if err == nil || strings.Contains(got, "internal error") {
-		t.Fatalf("caller read %q, err %v; want a dropped stream without the fixed 500", got, err)
+	if err == nil || got != ":\n" {
+		t.Fatalf("caller read %q, err %v; want the keep-alive, then a dropped stream without the fixed 500", got, err)
 	}
 	if out := hn.h.Output(); !strings.Contains(out, `"decision":"panic","status":200`) || strings.Contains(out, "goroutine") {
 		t.Fatalf("request line does not record the panic after headers, or a stack leaked:\n%s", out)
@@ -1258,43 +1298,23 @@ func (hn *harness) rawPost() (string, error) {
 	return string(b), err
 }
 
-// TestKnownLengthBodyStreams pins FlushInterval -1: a non-SSE body with a
-// Content-Length reaches the caller as it is written, not when it completes.
-func TestKnownLengthBodyStreams(t *testing.T) {
-	release := make(chan struct{})
+// TestJSONReplyFilteredWhole: a JSON reply is read whole before anything is
+// relayed, so a tools/list result written in two flushed parts is filtered as
+// one message; relaying the first part as it arrived would let part of the
+// unfiltered list through.
+func TestJSONReplyFilteredWhole(t *testing.T) {
 	up := newUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Length", "10")
-		_, _ = io.WriteString(w, "first")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"delete-object"},`)
 		http.NewResponseController(w).Flush()
-		select {
-		case <-release:
-		case <-time.After(5 * time.Second):
-		}
-		_, _ = io.WriteString(w, "secnd")
+		_, _ = io.WriteString(w, `{"name":"find-tasks"}]}}`)
 	})
 	cfg := staticConfig(up.url(), "")
+	cfg.Routes[0].DenyTools = []string{"delete-object"}
 	hn := newHarness(t, cfg, static(cfg), nil)
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, hn.srv.URL+"/mcp", strings.NewReader(listTools))
-	req.Header.Set("Authorization", "Bearer "+fakeInbound)
-	req.Header.Set("Content-Type", "application/json")
-	// Buffering would hold back the headers too, so time from the request.
-	start := time.Now()
-	res, err := hn.srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = res.Body.Close() }()
-	buf := make([]byte, 5)
-	if _, err := io.ReadFull(res.Body, buf); err != nil || string(buf) != "first" {
-		t.Fatalf("first chunk = %q, %v", buf, err)
-	}
-	if time.Since(start) > 3*time.Second {
-		t.Fatal("the first chunk arrived only after the upstream finished: the body was buffered")
-	}
-	close(release)
-	if rest, _ := io.ReadAll(res.Body); string(rest) != "secnd" {
-		t.Fatalf("rest = %q", rest)
+	res, body := hn.post(nil)
+	if want := `{"id":1,"jsonrpc":"2.0","result":{"tools":[{"name":"find-tasks"}]}}`; res.StatusCode != http.StatusOK || body != want {
+		t.Fatalf("got %d %q, want 200 %q", res.StatusCode, body, want)
 	}
 }
 

@@ -47,6 +47,28 @@ func TestFraming(t *testing.T) {
 	})
 }
 
+func TestNonPositiveLimitsRejectedBeforeReading(t *testing.T) {
+	for _, l := range []Limits{{}, {MaxLine: 64}, {MaxEvent: 128}, {MaxLine: -1, MaxEvent: 128}, {MaxLine: 64, MaxEvent: -1}} {
+		r := &countingReader{r: strings.NewReader("data: x\n\n")}
+		emitted := false
+		err := Transform(r, l, identity, func([]byte) error { emitted = true; return nil })
+		if !errors.Is(err, ErrBadLimits) || r.reads != 0 || emitted {
+			t.Errorf("%+v: err = %v, reads = %d, emitted = %v; want ErrBadLimits, nothing read or emitted", l, err, r.reads, emitted)
+		}
+	}
+}
+
+// countingReader counts Read calls.
+type countingReader struct {
+	r     io.Reader
+	reads int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	c.reads++
+	return c.r.Read(p)
+}
+
 func TestFieldsAndComments(t *testing.T) {
 	in := "\ufeff: keep-alive secret-text\n" +
 		"retry: 3000\nretry: soon\nid: a\x00b\nunknown: x\nevent\ndata\n\n" +

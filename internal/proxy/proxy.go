@@ -8,7 +8,9 @@
 // front of one httputil.ReverseProxy per route. The reverse proxy builds the outbound
 // request from an allowlist (S3), and its transport is wrapped by a decorator
 // that injects the upstream credential only for the route's own origin (S5)
-// and retries once after a forced refresh when the upstream answers 401.
+// and retries once after a forced refresh when the upstream answers 401. Its
+// ModifyResponse relays only JSON or SSE, bounded in size and idle time,
+// with tools/list results filtered and no echo of the credential (S4, S7, S11).
 package proxy
 
 import (
@@ -72,6 +74,9 @@ type Deps struct {
 	MaxConcurrent int
 	// UserAgent is sent upstream on every request; "" means DefaultUserAgent.
 	UserAgent string
+	// StreamIdle cuts an upstream response body that sends nothing for this
+	// long; 0 means DefaultStreamIdle.
+	StreamIdle time.Duration
 }
 
 // DefaultUserAgent is sent upstream when Deps.UserAgent is empty; cmd sends
@@ -104,6 +109,9 @@ func New(providers []Provider, d Deps) (http.Handler, error) {
 	}
 	if d.UserAgent == "" {
 		d.UserAgent = DefaultUserAgent
+	}
+	if d.StreamIdle <= 0 {
+		d.StreamIdle = DefaultStreamIdle
 	}
 
 	tokens := make(map[[sha256.Size]byte]string, len(providers))
@@ -266,6 +274,11 @@ var (
 	failEncoding       = failure{http.StatusBadGateway, "upstream_encoding", "upstream response encoding not supported"}
 	failRespHeader     = failure{http.StatusBadGateway, "upstream_header", "upstream response header repeated"}
 	failWrongOrigin    = failure{http.StatusBadGateway, "wrong_origin", "upstream request refused"}
+	failRespType       = failure{http.StatusBadGateway, "upstream_content_type", "upstream response type not supported"}
+	failRespTooLarge   = failure{http.StatusBadGateway, "upstream_too_large", "upstream response too large"}
+	failRespBad        = failure{http.StatusBadGateway, "upstream_bad_reply", "upstream reply could not be filtered"}
+	failReflection     = failure{http.StatusBadGateway, "upstream_reflection", "upstream response refused"}
+	failIdle           = failure{http.StatusBadGateway, "upstream_idle", "upstream response stalled"}
 )
 
 // decisionHealth is logged for /healthz and /readyz.

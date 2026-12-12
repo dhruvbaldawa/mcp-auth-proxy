@@ -20,9 +20,13 @@ import (
 var (
 	ErrLineTooLong   = errors.New("sse: line exceeds limit")
 	ErrEventTooLarge = errors.New("sse: event exceeds limit")
+	// ErrBadLimits is returned, before anything is read, for a limit that is
+	// not positive: a zero Limits would reject every non-empty line.
+	ErrBadLimits = errors.New("sse: limits must be positive")
 )
 
 // Limits bounds what Transform buffers: one line, and one event's fields.
+// Both must be positive.
 type Limits struct {
 	MaxLine  int
 	MaxEvent int
@@ -70,8 +74,12 @@ var keepAlive = []byte(":\n")
 // fn, and the returned event is serialized and passed to emit before the next
 // byte is read. A comment line emits ":\n" at once. An event cut off by EOF is
 // discarded, as the SSE spec requires. It returns the first error from r
-// (other than EOF), fn or emit, or ErrLineTooLong / ErrEventTooLarge.
+// (other than EOF), fn or emit, or ErrLineTooLong / ErrEventTooLarge, and
+// ErrBadLimits without reading when a limit is not positive.
 func Transform(r io.Reader, lim Limits, fn func(Event) (Event, error), emit func([]byte) error) error {
+	if lim.MaxLine <= 0 || lim.MaxEvent <= 0 {
+		return ErrBadLimits
+	}
 	p := parser{r: bufio.NewReader(r), lim: lim}
 	for {
 		line, err := p.line()

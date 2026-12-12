@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/config"
@@ -120,19 +121,40 @@ func toolName(tool json.RawMessage) (string, bool) {
 	return name, true
 }
 
-// Reflects reports whether body contains any non-empty needle, either raw or
-// as encoding/json would escape it inside a string (with or without HTML
-// escaping, and with "/" written as "\/"). The proxy turns a hit into a 502
-// so an upstream that echoes the injected credential can't leak it (S11).
-func Reflects(body []byte, needles []string) bool {
+// Reflector detects a credential reflected in an upstream body. It holds the
+// escaped forms of one needle set, computed once by NewReflector, so a
+// streamed reply's every event is scanned without re-encoding the needles.
+type Reflector struct {
+	needles []string
+	forms   [][]byte
+}
+
+// NewReflector returns the detector for needles; empty needles are skipped.
+func NewReflector(needles []string) *Reflector {
+	r := &Reflector{needles: slices.Clone(needles)}
 	for _, n := range needles {
 		if n == "" {
 			continue
 		}
 		for _, form := range escapedForms(n) {
-			if bytes.Contains(body, []byte(form)) {
-				return true
-			}
+			r.forms = append(r.forms, []byte(form))
+		}
+	}
+	return r
+}
+
+// For reports whether r was built from exactly needles, so a caller can keep
+// using r until the credential's needles change.
+func (r *Reflector) For(needles []string) bool { return slices.Equal(r.needles, needles) }
+
+// Reflected reports whether body contains any needle, either raw or as
+// encoding/json would escape it inside a string (with or without HTML
+// escaping, and with "/" written as "\/"). The proxy turns a hit into a 502
+// so an upstream that echoes the injected credential can't leak it (S11).
+func (r *Reflector) Reflected(body []byte) bool {
+	for _, form := range r.forms {
+		if bytes.Contains(body, form) {
+			return true
 		}
 	}
 	return false

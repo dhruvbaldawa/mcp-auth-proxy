@@ -11,7 +11,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -215,18 +214,7 @@ func gateHeaders(next http.Handler) http.Handler {
 
 // isJSON reports whether a Content-Type value is application/json with no
 // parameter other than charset=utf-8.
-func isJSON(v string) bool {
-	mt, params, err := mime.ParseMediaType(v)
-	if err != nil || mt != "application/json" {
-		return false
-	}
-	for k, p := range params {
-		if k != "charset" || !strings.EqualFold(p, "utf-8") {
-			return false
-		}
-	}
-	return true
-}
+func isJSON(v string) bool { return isMediaType(v, mediaJSON) }
 
 // capBody buffers a POST body of at most MaxBody bytes so a 401 retry can
 // resend it; a larger one gets 413 and nothing is forwarded. GET and DELETE
