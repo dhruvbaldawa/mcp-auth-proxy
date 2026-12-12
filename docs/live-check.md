@@ -5,9 +5,9 @@ This checklist shows that a grant obtained by `consent` and injected by
 rotates refresh tokens. Gate G1 passed on 2026-12-12; its results are at the
 end. To re-run the check, fill in the blanks (`____`).
 
-The proxy still has **no JSON-RPC policy**: every method and tool is
-forwarded. Run it only on your laptop, bound to `127.0.0.1`, and stop it when
-you are done.
+The proxy enforces each route's method and tool policy (step 3). This
+checklist still runs it on your laptop, bound to `127.0.0.1`, with throwaway
+inbound tokens; stop it when you are done. For a deployment, see the README.
 
 ## 0. Setup
 

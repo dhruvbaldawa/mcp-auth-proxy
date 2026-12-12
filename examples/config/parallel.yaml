@@ -1,0 +1,15 @@
+# Parallel MCP (web search) with a static API key sent as a bearer token.
+#
+# The key is not in any file: set-key seals it into the state volume.
+#   printf '%s' "$PARALLEL_API_KEY" | docker exec -i mcp-auth-proxy \
+#     /mcp-auth-proxy set-key --config /etc/mcp-auth-proxy/config.yaml --provider parallel
+age_identity_file: /run/secrets/age.key
+providers:
+  - name: parallel
+    inbound_token_file: /run/secrets/parallel.inbound
+    credential:
+      type: static
+      # header defaults to Authorization and format to "Bearer {{value}}".
+    routes:
+      - prefix: /parallel
+        upstream: https://mcp.parallel.ai/mcp

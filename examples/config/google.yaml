@@ -1,0 +1,31 @@
+# Google Gmail and Calendar MCP behind one OAuth grant.
+#
+# Create a Google Cloud OAuth client of type "Desktop app"; it accepts any
+# loopback callback port. Consent (on a workstation, see the README):
+#   mcp-auth-proxy consent --config config.yaml --provider google --port 0 \
+#     --recipient age1pq1... \
+#     --auth-param access_type=offline --auth-param prompt=consent \
+#     --auth-param include_granted_scopes=false
+age_identity_file: /run/secrets/age.key
+providers:
+  - name: google
+    inbound_token_file: /run/secrets/google.inbound
+    credential:
+      type: oauth2_refresh
+      token_url: https://oauth2.googleapis.com/token
+      client_id: "000000000000-example.apps.googleusercontent.com"
+      client_secret_file: /run/secrets/google.client-secret
+      scopes:
+        - https://www.googleapis.com/auth/gmail.readonly
+        - https://www.googleapis.com/auth/calendar.events.readonly
+      # The two routes have different upstreams, so the RFC 8707 resource
+      # must be named. One grant serves both.
+      resource: https://gmailmcp.googleapis.com/mcp/v1
+    routes:
+      - prefix: /gmail
+        upstream: https://gmailmcp.googleapis.com/mcp/v1
+      # calendar.events.readonly does not cover list_calendars (it answers 403
+      # "insufficient scopes"), so the route is locked to the event tools.
+      - prefix: /calendar
+        upstream: https://calendarmcp.googleapis.com/mcp/v1
+        allow_tools: [list_events, get_event, search_events]

@@ -1,0 +1,44 @@
+# mcp-auth-proxy as a Compose service, hardened per the README's deployment
+# guidance. Adjust the host paths and the image tag; pin the image by digest
+# once you have verified its attestation.
+#
+# Host layout:
+#   ./config.yaml          the proxy config (the providers from examples/config
+#                          combined into one providers: list)
+#   /run/mcp-auth-proxy/   tmpfs: age.key (unsealed at boot), the inbound
+#                          tokens and client secrets; readable by UID 65532
+name: mcp-auth-proxy
+
+services:
+  mcp-auth-proxy:
+    image: ghcr.io/dhruvbaldawa/mcp-auth-proxy:v0.1.0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65532:65532"
+    pids_limit: 128
+    restart: unless-stopped
+    volumes:
+      - ./config.yaml:/etc/mcp-auth-proxy/config.yaml:ro
+      - /run/mcp-auth-proxy:/run/secrets:ro
+      - state:/var/lib/mcp-auth-proxy
+    # mcp: the only network callers share with the proxy. egress: the
+    # proxy's way out to the upstream MCP servers.
+    networks: [mcp, egress]
+    # No ports: callers on the mcp network use http://mcp-auth-proxy:8080/<route>.
+
+  # Your agent joins only the internal network, so its sole way to the
+  # upstreams is through the proxy:
+  # agent:
+  #   image: ...
+  #   networks: [mcp]
+
+networks:
+  mcp:
+    internal: true
+  egress: {}
+
+volumes:
+  # Holds every provider's encrypted state, including rotated refresh tokens.
+  # Back it up; losing it means running consent again.
+  state: {}

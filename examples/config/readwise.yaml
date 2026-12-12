@@ -1,0 +1,29 @@
+# Readwise MCP (highlights, Reader and Books) with a dynamically registered
+# public client.
+#
+#   mcp-auth-proxy consent --config config.yaml --provider readwise --register --recipient age1pq1...
+# then copy the printed client_id and callback_port below. The client is bound
+# to the port it registered with: Readwise rejects any other port with
+# "Mismatching redirect URI". Readwise rotates the refresh token on every
+# refresh and rejects a retired one.
+age_identity_file: /run/secrets/age.key
+providers:
+  - name: readwise
+    inbound_token_file: /run/secrets/readwise.inbound
+    credential:
+      type: oauth2_refresh
+      token_url: https://readwise.io/o/token/
+      # "read" alone gives an access token the MCP server rejects (401
+      # invalid_token); it needs the full advertised set.
+      scopes: [openid, read, write]
+      # client_id: "<from consent --register>"
+      # callback_port: <from consent --register>
+    routes:
+      - prefix: /readwise
+        upstream: https://mcp2.readwise.io/mcp
+        # The delete tools Readwise documents. Check tools/list after
+        # upgrades: a new delete tool is allowed until it is listed here.
+        deny_tools:
+          - readwise_delete_highlight
+          - books_delete_books
+          - books_delete_sessions

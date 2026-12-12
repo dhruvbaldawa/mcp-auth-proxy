@@ -1,0 +1,15 @@
+# Context7 hosted MCP (library docs) with a static API key in a custom header.
+#
+#   printf '%s' "$CONTEXT7_API_KEY" | docker exec -i mcp-auth-proxy \
+#     /mcp-auth-proxy set-key --config /etc/mcp-auth-proxy/config.yaml --provider context7
+age_identity_file: /run/secrets/age.key
+providers:
+  - name: context7
+    inbound_token_file: /run/secrets/context7.inbound
+    credential:
+      type: static
+      header: CONTEXT7_API_KEY
+      format: "{{value}}"
+    routes:
+      - prefix: /context7
+        upstream: https://mcp.context7.com/mcp

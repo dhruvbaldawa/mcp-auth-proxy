@@ -1,0 +1,26 @@
+# Todoist MCP with a dynamically registered public client.
+#
+# First consent registers the client:
+#   mcp-auth-proxy consent --config config.yaml --provider todoist --register --recipient age1pq1...
+# It ends with 'Set credential.client_id: "<id>" and credential.callback_port: <port>';
+# copy both below. Todoist rotates the refresh token on every refresh, and the
+# proxy re-encrypts the new one into its state file.
+age_identity_file: /run/secrets/age.key
+providers:
+  - name: todoist
+    inbound_token_file: /run/secrets/todoist.inbound
+    credential:
+      type: oauth2_refresh
+      token_url: https://todoist.com/oauth/access_token
+      # The scope G1 was run with. A wider scope must also be what Todoist
+      # grants, or consent refuses to write state and names the scopes.
+      scopes: [data:read]
+      # client_id: "<from consent --register>"
+      # callback_port: <from consent --register>
+    routes:
+      - prefix: /todoist
+        upstream: https://ai.todoist.net/mcp
+        # Every other tool stays allowed. delete-object deletes any task,
+        # project, section, label or comment; denying it here keeps that true
+        # even if the grant is later widened.
+        deny_tools: [delete-object]
