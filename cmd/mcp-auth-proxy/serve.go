@@ -25,11 +25,6 @@ import (
 // Docker's default 10s stop grace, so open streams are closed by us, not by SIGKILL.
 const shutdownTimeout = 8 * time.Second
 
-// noPolicyRefusal is printed when --skeleton-no-policy is missing.
-const noPolicyRefusal = `mcp-auth-proxy serve: refusing to start: this build has no JSON-RPC method or tool policy yet.
-Every method and tool would be forwarded. Pass --skeleton-no-policy to run it anyway (live checks only).
-`
-
 // serveDeps are the serve subcommand's I/O edges, swapped in tests.
 type serveDeps struct {
 	readFile func(string) ([]byte, error)
@@ -57,7 +52,6 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer, d se
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "path to the YAML config (required)")
-	noPolicy := fs.Bool("skeleton-no-policy", false, "run without JSON-RPC policy (live checks only)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
@@ -69,9 +63,6 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer, d se
 		return serveUsageError(stderr, fmt.Sprintf("unexpected argument %q", fs.Arg(0)))
 	case *cfgPath == "":
 		return serveUsageError(stderr, "--config is required")
-	case !*noPolicy:
-		_, _ = io.WriteString(stderr, noPolicyRefusal)
-		return exitUsage
 	}
 
 	log := slog.New(slog.NewJSONHandler(stdout, nil))
@@ -80,13 +71,13 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer, d se
 		_, _ = fmt.Fprintf(stderr, "mcp-auth-proxy serve: %v\n", err)
 		return exitError
 	}
-	log.Warn("serving without JSON-RPC policy (--skeleton-no-policy)", "listen", ln.Addr().String())
+	log.Info("serving", "listen", ln.Addr().String())
 	return serveUntilDone(ctx, srv, ln, log)
 }
 
 // serveUsageError prints a usage error and returns exitUsage.
 func serveUsageError(stderr io.Writer, msg string) int {
-	_, _ = fmt.Fprintf(stderr, "mcp-auth-proxy serve: %s\nUsage: mcp-auth-proxy serve --config <file> --skeleton-no-policy\n", msg)
+	_, _ = fmt.Fprintf(stderr, "mcp-auth-proxy serve: %s\nUsage: mcp-auth-proxy serve --config <file>\n", msg)
 	return exitUsage
 }
 

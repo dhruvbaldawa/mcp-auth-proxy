@@ -1,4 +1,4 @@
-// ABOUTME: Behaviour tests for the skeleton proxy against a recording fake
+// ABOUTME: Behaviour tests for the proxy against a recording fake
 // ABOUTME: upstream: auth, injection, allowlists, 401 retry, errors, streaming, limits.
 
 package proxy
@@ -320,7 +320,10 @@ func TestBodyCap(t *testing.T) {
 	if n := len(up.requests()); n != 0 {
 		t.Fatalf("an oversized body reached the upstream (%d requests)", n)
 	}
-	exact := strings.Repeat("b", MaxBody)
+	// A valid message of exactly MaxBody bytes, already canonical, so the
+	// re-marshaled bytes the upstream gets are the same.
+	head, tail := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":"`, `"}}`
+	exact := head + strings.Repeat("b", MaxBody-len(head)-len(tail)) + tail
 	if res, _ := hn.do(http.MethodPost, "/mcp", exact, nil); res.StatusCode != http.StatusOK {
 		t.Fatalf("a body of exactly MaxBody got %d", res.StatusCode)
 	}
@@ -334,12 +337,12 @@ func TestExactRouteMatch(t *testing.T) {
 	cfg := staticConfig(up.url(), "")
 	hn := newHarness(t, cfg, static(cfg), nil)
 	for _, p := range []string{"/mcp", "/mcp/"} {
-		if res, _ := hn.do(http.MethodPost, p, "{}", nil); res.StatusCode != http.StatusOK {
+		if res, _ := hn.do(http.MethodPost, p, listTools, nil); res.StatusCode != http.StatusOK {
 			t.Fatalf("%s got %d", p, res.StatusCode)
 		}
 	}
 	for _, p := range []string{"/mcp/x", "/mcpx", "/", "/mcp//", "/MCP"} {
-		res, body := hn.do(http.MethodPost, p, "{}", nil)
+		res, body := hn.do(http.MethodPost, p, listTools, nil)
 		wantFailure(t, res, body, http.StatusNotFound, failNotFound)
 	}
 	if n := len(up.requests()); n != 2 {
@@ -802,7 +805,7 @@ func TestConcurrencyCap(t *testing.T) {
 	hn := newHarness(t, cfg, static(cfg), func(d *Deps) { d.MaxConcurrent = 1 })
 	done := make(chan int)
 	go func() {
-		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, hn.srv.URL+"/mcp", strings.NewReader("{}"))
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, hn.srv.URL+"/mcp", strings.NewReader(listTools))
 		req.Header.Set("Authorization", "Bearer "+fakeInbound)
 		req.Header.Set("Content-Type", "application/json")
 		res, err := hn.srv.Client().Do(req)
@@ -834,7 +837,7 @@ func TestRequestLogAndObserver(t *testing.T) {
 	cfg := staticConfig(up.url(), "")
 	cfg.Routes[0].Prefix = long
 	hn := newHarness(t, cfg, static(cfg), nil)
-	if res, _ := hn.do(http.MethodPost, long, "{}", nil); res.StatusCode != http.StatusOK {
+	if res, _ := hn.do(http.MethodPost, long, listTools, nil); res.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", res.StatusCode)
 	}
 	var line map[string]any
@@ -850,7 +853,7 @@ func TestRequestLogAndObserver(t *testing.T) {
 		t.Fatal("no request log line")
 	}
 	wantRoute := long[:MaxLoggedName]
-	if line["provider"] != "test" || line["route"] != wantRoute || line["method"] != "" || line["tool"] != "" || line["decision"] != "forwarded" ||
+	if line["provider"] != "test" || line["route"] != wantRoute || line["method"] != "tools/list" || line["tool"] != "" || line["decision"] != "forwarded" ||
 		line["status"] != float64(200) || line["upstream_status"] != float64(200) {
 		t.Fatalf("request line = %v", line)
 	}
@@ -868,7 +871,7 @@ func TestRequestLogAndObserver(t *testing.T) {
 		{kind: "request_start", route: long},
 		{kind: "upstream_start", route: long},
 		{kind: "upstream_end", route: long, status: 200},
-		{kind: "request_end", route: long, decision: "forwarded", status: 200},
+		{kind: "request_end", route: long, method: "tools/list", decision: "forwarded", status: 200},
 	}
 	if got := hn.obs.snapshot(); !slices.Equal(got, want) {
 		t.Fatalf("observer events = %v, want %v", got, want)
@@ -1077,7 +1080,7 @@ func blockingUpstream(t *testing.T) (*upstream, *atomic.Int32, func()) {
 func (hn *harness) send(method, path string) <-chan int {
 	done := make(chan int, 1)
 	go func() {
-		req, _ := http.NewRequestWithContext(context.Background(), method, hn.srv.URL+path, strings.NewReader("{}"))
+		req, _ := http.NewRequestWithContext(context.Background(), method, hn.srv.URL+path, strings.NewReader(listTools))
 		req.Header.Set("Authorization", "Bearer "+fakeInbound)
 		req.Header.Set("Content-Type", "application/json")
 		res, err := hn.srv.Client().Do(req)
@@ -1239,7 +1242,7 @@ func TestPanicAfterHeadersDropsConnection(t *testing.T) {
 // rawPost POSTs a JSON-RPC call and returns whatever body arrived and the read error.
 func (hn *harness) rawPost() (string, error) {
 	hn.t.Helper()
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, hn.srv.URL+"/mcp", strings.NewReader("{}"))
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, hn.srv.URL+"/mcp", strings.NewReader(listTools))
 	if err != nil {
 		hn.t.Fatal(err)
 	}
@@ -1272,7 +1275,7 @@ func TestKnownLengthBodyStreams(t *testing.T) {
 	})
 	cfg := staticConfig(up.url(), "")
 	hn := newHarness(t, cfg, static(cfg), nil)
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, hn.srv.URL+"/mcp", strings.NewReader("{}"))
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, hn.srv.URL+"/mcp", strings.NewReader(listTools))
 	req.Header.Set("Authorization", "Bearer "+fakeInbound)
 	req.Header.Set("Content-Type", "application/json")
 	// Buffering would hold back the headers too, so time from the request.

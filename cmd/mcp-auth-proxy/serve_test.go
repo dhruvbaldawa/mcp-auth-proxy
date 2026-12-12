@@ -105,7 +105,7 @@ func listenAddr(t *testing.T, h *testutil.Hygiene) string {
 func startServe(ctx context.Context, cfgPath string, stdout io.Writer, stderr io.Writer) <-chan int {
 	code := make(chan int, 1)
 	go func() {
-		code <- runServe(ctx, []string{"--config", cfgPath, "--skeleton-no-policy"}, stdout, stderr, defaultServeDeps())
+		code <- runServe(ctx, []string{"--config", cfgPath}, stdout, stderr, defaultServeDeps())
 	}()
 	return code
 }
@@ -131,7 +131,7 @@ func callWith(token, method, url string) (int, string) {
 	return res.StatusCode, string(b)
 }
 
-func TestServeFlagsAndPolicyRefusal(t *testing.T) {
+func TestServeFlags(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		args       []string
@@ -139,10 +139,11 @@ func TestServeFlagsAndPolicyRefusal(t *testing.T) {
 		wantStderr string
 	}{
 		{"no flags", nil, exitUsage, "--config is required"},
-		{"no policy flag", []string{"--config", "/nonexistent.yaml"}, exitUsage, "refusing to start: this build has no JSON-RPC method or tool policy"},
-		{"extra argument", []string{"--config", "x", "--skeleton-no-policy", "extra"}, exitUsage, `unexpected argument "extra"`},
+		{"extra argument", []string{"--config", "x", "extra"}, exitUsage, `unexpected argument "extra"`},
 		{"unknown flag", []string{"--nope"}, exitUsage, "flag provided but not defined"},
-		{"missing config file", []string{"--config", "/nonexistent.yaml", "--skeleton-no-policy"}, exitError, "reading config"},
+		// The policy is always enforced; the skeleton's opt-out is gone.
+		{"removed skeleton flag", []string{"--config", "x", "--skeleton-no-policy"}, exitUsage, "flag provided but not defined: -skeleton-no-policy"},
+		{"missing config file", []string{"--config", "/nonexistent.yaml"}, exitError, "reading config"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var listened bool
@@ -420,7 +421,7 @@ func TestServeRefusesBadState(t *testing.T) {
 				listened = true
 				return nil, errors.New("unexpected listen")
 			}
-			code := runServe(context.Background(), []string{"--config", o.cfg, "--skeleton-no-policy"}, h, h, d)
+			code := runServe(context.Background(), []string{"--config", o.cfg}, h, h, d)
 			if code != exitError || listened {
 				t.Fatalf("exit = %d listened = %v, want %d before listening", code, listened, exitError)
 			}
@@ -502,7 +503,9 @@ func TestServeBinary(t *testing.T) {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
 	var userAgent atomic.Value
+	var upstreamCalls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
 		userAgent.Store(r.UserAgent())
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
@@ -511,21 +514,31 @@ func TestServeBinary(t *testing.T) {
 	cfg := staticServeConfig(t, up.URL+"/mcp")
 	h := newServeHygiene(t)
 
-	t.Run("refuses without --skeleton-no-policy", func(t *testing.T) {
-		var stdout, stderr bytes.Buffer
-		// A binary that wrongly starts serving is killed instead of hanging the test.
-		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, bin, "serve", "--config", cfg) //nolint:gosec // G204: the test's own binary.
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		err := cmd.Run()
-		h.Capture(stdout.String() + stderr.String())
-		if ee, ok := errors.AsType[*exec.ExitError](err); !ok || ee.ExitCode() != exitUsage {
-			t.Fatalf("exit = %v, want %d", err, exitUsage)
+	t.Run("enforces the default method policy", func(t *testing.T) {
+		b := startBinary(t, bin, cfg, h)
+		defer func() {
+			_ = b.cmd.Process.Signal(syscall.SIGTERM)
+			_ = b.wait(t, 15*time.Second)
+		}()
+		before := upstreamCalls.Load()
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+b.addr+"/mcp",
+			strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"file:///etc/passwd"}}`))
+		req.Header.Set("Authorization", "Bearer "+serveInbound)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !strings.Contains(stderr.String(), "--skeleton-no-policy") || stdout.Len() != 0 {
-			t.Fatalf("stderr %q stdout %q", stderr.String(), stdout.String())
+		body, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		want := `{"jsonrpc":"2.0","id":9,"error":{"code":-32601,"message":"method not allowed"}}` + "\n"
+		if res.StatusCode != http.StatusOK || string(body) != want {
+			t.Fatalf("denied method = %d %q, want 200 %q", res.StatusCode, body, want)
 		}
+		if n := upstreamCalls.Load() - before; n != 0 {
+			t.Fatalf("upstream saw %d requests for a denied method", n)
+		}
+		b.waitFor(t, `"decision":"denied"`)
 	})
 
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
@@ -597,11 +610,11 @@ type runningBinary struct {
 	lines chan string
 }
 
-// startBinary starts bin serve --config cfg --skeleton-no-policy and waits
+// startBinary starts bin serve --config cfg and waits
 // for its listen line.
 func startBinary(t *testing.T, bin, cfg string, h *testutil.Hygiene) *runningBinary {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), bin, "serve", "--config", cfg, "--skeleton-no-policy") //nolint:gosec // G204: the test's own binary.
+	cmd := exec.CommandContext(t.Context(), bin, "serve", "--config", cfg) //nolint:gosec // G204: the test's own binary.
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)

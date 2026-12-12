@@ -63,8 +63,8 @@ func logRequests(log *slog.Logger, now func() time.Time) func(http.Handler) http
 				log.LogAttrs(r.Context(), slog.LevelInfo, "request",
 					slog.String("provider", rec.provider),
 					slog.String("route", truncate(rec.route)),
-					slog.String("method", ""),
-					slog.String("tool", ""),
+					slog.String("method", truncate(rec.method)),
+					slog.String("tool", truncate(rec.tool)),
 					slog.String("decision", rec.decision),
 					slog.Int("status", rec.status),
 					slog.Int("upstream_status", rec.upstream),
@@ -190,8 +190,9 @@ func gateMethod(allowGet bool) func(http.Handler) http.Handler {
 }
 
 // gateHeaders rejects a request that repeats any header the proxy forwards
-// (S3) and a POST whose Content-Type is not application/json (charset, if
-// given, utf-8).
+// (S3), and a POST whose Content-Type is not application/json (charset, if
+// given, utf-8) or that has any Content-Encoding (S1): the policy gate must
+// read the same bytes the upstream would decode.
 func gateHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for _, name := range forwardedRequestHeaders {
@@ -202,6 +203,10 @@ func gateHeaders(next http.Handler) http.Handler {
 		}
 		if r.Method == http.MethodPost && !isJSON(r.Header.Get("Content-Type")) {
 			failContentType.write(w, r)
+			return
+		}
+		if r.Method == http.MethodPost && len(r.Header.Values("Content-Encoding")) > 0 {
+			failReqEncoding.write(w, r)
 			return
 		}
 		next.ServeHTTP(w, r)

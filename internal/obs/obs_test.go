@@ -6,6 +6,9 @@ package obs
 import (
 	"context"
 	"testing"
+
+	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/config"
+	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/policy"
 )
 
 var _ Observer = Nop{}
@@ -17,10 +20,13 @@ func TestMethodLabel(t *testing.T) {
 		"tools/call":                "tools/call",
 		"notifications/initialized": "notifications/*",
 		"notifications/x/y":         "notifications/*",
-		"notifications":             DeniedLabel,
-		"resources/read":            DeniedLabel,
-		"":                          DeniedLabel,
-		"tools/call/extra":          DeniedLabel,
+		// The policy denies it (the glob needs something after the slash),
+		// so the label must say so too.
+		"notifications/":   DeniedLabel,
+		"notifications":    DeniedLabel,
+		"resources/read":   DeniedLabel,
+		"":                 DeniedLabel,
+		"tools/call/extra": DeniedLabel,
 	}
 	for method, want := range cases {
 		if got := MethodLabel(method, allow); got != want {
@@ -33,6 +39,21 @@ func TestMethodLabel(t *testing.T) {
 	// A bare "*" is not a prefix pattern.
 	if got := MethodLabel("anything", []string{"*"}); got != DeniedLabel {
 		t.Errorf("bare star: got %q", got)
+	}
+}
+
+// The label must never claim a method was admitted when the policy denies it,
+// or the reverse.
+func TestMethodLabelAgreesWithPolicy(t *testing.T) {
+	allow := append([]string{"resources/*", "a/b/*"}, config.DefaultAllowMethods...)
+	for _, m := range []string{
+		"initialize", "ping", "tools/list", "tools/call", "tools/call/x", "notifications/",
+		"notifications/initialized", "notifications", "resources/", "resources/read",
+		"a/b/", "a/b/c", "a/bc", "Ping", "", "*", "notifications/*",
+	} {
+		if denied := MethodLabel(m, allow) == DeniedLabel; denied == policy.MethodAllowed(m, allow) {
+			t.Errorf("%q: label %q disagrees with MethodAllowed=%v", m, MethodLabel(m, allow), policy.MethodAllowed(m, allow))
+		}
 	}
 }
 

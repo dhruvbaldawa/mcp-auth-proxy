@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -119,6 +120,7 @@ func (e *tokenEndpoint) count() int {
 // obsEvent is one Observer call, flattened for comparison.
 type obsEvent struct {
 	kind, route, decision string
+	method, tool          string
 	status                int
 }
 
@@ -136,12 +138,12 @@ func (r *recorder) add(e obsEvent) {
 }
 
 func (r *recorder) RequestStart(ctx context.Context, q obs.Request) context.Context {
-	r.add(obsEvent{kind: "request_start", route: q.Route})
+	r.add(obsEvent{kind: "request_start", route: q.Route, method: q.Method, tool: q.Tool})
 	return ctx
 }
 
 func (r *recorder) RequestEnd(_ context.Context, q obs.Request, decision string, status int, _ time.Duration) {
-	r.add(obsEvent{kind: "request_end", route: q.Route, decision: decision, status: status})
+	r.add(obsEvent{kind: "request_end", route: q.Route, method: q.Method, tool: q.Tool, decision: decision, status: status})
 }
 
 func (r *recorder) UpstreamStart(ctx context.Context, route string) context.Context {
@@ -159,8 +161,9 @@ func (r *recorder) snapshot() []obsEvent {
 	return append([]obsEvent(nil), r.events...)
 }
 
-// staticConfig is a provider with one route /mcp to up and a static credential
-// sent as header (Authorization when empty).
+// staticConfig is a provider with one route /mcp to up, the default method
+// allowlist and every tool allowed, and a static credential sent as header
+// (Authorization when empty).
 func staticConfig(up, header string) config.Provider {
 	format := config.DefaultStaticFormat
 	if header == "" {
@@ -172,8 +175,14 @@ func staticConfig(up, header string) config.Provider {
 		Name: "test",
 		Credential: config.Credential{Type: config.CredentialStatic,
 			Static: &config.Static{Header: header, Format: format}},
-		Routes: []config.Route{{Prefix: "/mcp", Upstream: up}},
+		Routes: []config.Route{defaultRoute(up)},
 	}
+}
+
+// defaultRoute is /mcp to up with the policy a route gets when the config
+// sets none: the default methods, every tool.
+func defaultRoute(up string) config.Route {
+	return config.Route{Prefix: "/mcp", Upstream: up, AllowMethods: slices.Clone(config.DefaultAllowMethods)}
 }
 
 // oauthConfig is a provider with one route /mcp to up and an oauth2 credential.
@@ -182,7 +191,7 @@ func oauthConfig(up, tokenURL string) config.Provider {
 		Name: "test",
 		Credential: config.Credential{Type: config.CredentialOAuth2Refresh,
 			OAuth2: &config.OAuth2{TokenURL: tokenURL, ClientID: "client-id-not-secret", AuthStyle: config.AuthStyleAuto}},
-		Routes: []config.Route{{Prefix: "/mcp", Upstream: up}},
+		Routes: []config.Route{defaultRoute(up)},
 	}
 }
 
@@ -294,10 +303,14 @@ func (hn *harness) do(method, path, body string, edit func(*http.Request)) (*rep
 	return &reply{res.StatusCode, res.Header, res.Trailer}, string(b)
 }
 
+// listTools is a JSON-RPC tools/list request in canonical form, so the
+// upstream receives exactly these bytes.
+const listTools = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+
 // post sends a JSON-RPC POST to /mcp.
 func (hn *harness) post(edit func(*http.Request)) (*reply, string) {
 	hn.t.Helper()
-	return hn.do(http.MethodPost, "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, edit)
+	return hn.do(http.MethodPost, "/mcp", listTools, edit)
 }
 
 // wantFailure asserts a fixed JSON-RPC error answer with status.

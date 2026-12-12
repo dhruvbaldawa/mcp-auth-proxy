@@ -4,14 +4,11 @@
 // Package proxy is the inbound HTTP side of mcp-auth-proxy. New composes
 // recover, request logging, a concurrency cap, bearer auth (which identifies
 // the caller's provider), exact route matching, a provider check, an HTTP
-// method gate, a header gate and a body cap in front of one
-// httputil.ReverseProxy per route. The reverse proxy builds the outbound
+// method gate, a header gate, a body cap and the JSON-RPC policy gate in
+// front of one httputil.ReverseProxy per route. The reverse proxy builds the outbound
 // request from an allowlist (S3), and its transport is wrapped by a decorator
 // that injects the upstream credential only for the route's own origin (S5)
 // and retries once after a forced refresh when the upstream answers 401.
-//
-// This is the skeleton: there is no JSON-RPC policy yet, so cmd refuses to
-// serve it without --skeleton-no-policy.
 package proxy
 
 import (
@@ -141,6 +138,7 @@ func New(providers []Provider, d Deps) (http.Handler, error) {
 				gateMethod(rt.AllowGetStream),
 				gateHeaders,
 				capBody,
+				enforce(rt),
 			)
 			// routed runs first, so a cross-provider 401 is logged and
 			// observed with the route it targeted.
@@ -255,6 +253,7 @@ var (
 	failMethod       = failure{http.StatusMethodNotAllowed, "method_not_allowed", "HTTP method not allowed"}
 	failHeader       = failure{http.StatusBadRequest, "bad_header", "a forwarded header appears more than once"}
 	failContentType  = failure{http.StatusUnsupportedMediaType, "bad_content_type", "Content-Type must be application/json"}
+	failReqEncoding  = failure{http.StatusUnsupportedMediaType, "bad_content_encoding", "request Content-Encoding is not supported"}
 	failBody         = failure{http.StatusBadRequest, "bad_body", "the request body could not be read"}
 	failTooLarge     = failure{http.StatusRequestEntityTooLarge, "too_large", "request body too large"}
 	failOverloaded   = failure{http.StatusServiceUnavailable, "overloaded", "too many concurrent requests"}
@@ -291,18 +290,23 @@ type record struct {
 	// provider is the provider whose inbound token the caller presented.
 	provider string
 	route    string
-	decision string
-	status   int
-	upstream int
+	// method and tool are the caller's names, logged truncated; the labels
+	// are their bounded forms for the Observer (obs.MethodLabel, ToolLabel).
+	method, methodLabel string
+	tool, toolLabel     string
+	decision            string
+	status              int
+	upstream            int
 
 	obs    obs.Observer
 	obsCtx context.Context
 }
 
-// request returns the Observer's bounded labels (the route is a configured
-// prefix); method and tool stay empty until JSON-RPC parsing exists.
+// request returns the Observer's bounded labels: the route is a configured
+// prefix, method and tool are labels set by the policy gate (empty before it
+// runs, so RequestStart never carries them).
 func (r *record) request() obs.Request {
-	return obs.Request{Route: r.route}
+	return obs.Request{Route: r.route, Method: r.methodLabel, Tool: r.toolLabel}
 }
 
 type recordKey struct{}

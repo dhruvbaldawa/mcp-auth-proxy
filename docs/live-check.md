@@ -139,11 +139,16 @@ no state, then store the secret in `credential.client_secret_file`.
 ## 3. Serve
 
 ```sh
-./mcp-auth-proxy serve --config "$S/config.yaml" --skeleton-no-policy
+./mcp-auth-proxy serve --config "$S/config.yaml"
 ```
 
-Without `--skeleton-no-policy` it refuses to start (exit 2). Logs are JSON
-lines on stdout, one per request, with `provider` and `route`. One signal
+Every POST is parsed strictly and checked against the route's policy
+(`allow_methods`, default `initialize`, `ping`, `notifications/*`,
+`server/discover`, `tools/list`, `tools/call`; `allow_tools`/`deny_tools`).
+A denied request is answered locally with a JSON-RPC error and never reaches
+the provider. Logs are JSON lines on stdout, one per request, with
+`provider`, `route`, `method`, `tool` and `decision` (`forwarded`, `denied`,
+`bad_message`, `header_mismatch`, ...). One signal
 drains in-flight requests for up to 8 seconds; a second signal kills the
 process.
 

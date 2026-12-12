@@ -9,6 +9,18 @@ import (
 	"testing"
 )
 
+// TestErrorIsNotAnError pins the typed-nil guard: *Error must not implement
+// error, so a nil *Error (allow) can never become a non-nil error interface
+// (deny everything) at a call site.
+func TestErrorIsNotAnError(t *testing.T) {
+	if _, isErr := any(&Error{}).(error); isErr {
+		t.Fatal("*jsonrpc.Error implements error; a nil *Error returned as error would deny every request")
+	}
+	if _, isErr := any(Error{}).(error); isErr {
+		t.Fatal("jsonrpc.Error implements error")
+	}
+}
+
 // TestParseRejects is the differential table: every input that a lenient or
 // case-insensitive parser could read differently from the policy must be
 // refused with the listed code.

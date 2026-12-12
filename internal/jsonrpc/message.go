@@ -11,7 +11,6 @@ package jsonrpc
 import (
 	"bytes"
 	"encoding/json"
-	"strconv"
 )
 
 // JSON-RPC and MCP error codes the proxy answers with.
@@ -27,14 +26,15 @@ const (
 
 // Error is a JSON-RPC error the proxy answers with locally. Message is fixed
 // text chosen by the proxy, never caller input.
+//
+// Design: *Error deliberately does not implement the error interface. Parse,
+// policy.Check and policy.CheckHeaders return a nil *Error to allow; were it
+// an error, returning that nil pointer through an `error` result would make a
+// non-nil interface and deny every request. As a plain type, that conversion
+// does not compile.
 type Error struct {
 	Code    int
 	Message string
-}
-
-// Error implements error.
-func (e *Error) Error() string {
-	return "jsonrpc " + strconv.Itoa(e.Code) + ": " + e.Message
 }
 
 // Kind is the shape of a message (S2).

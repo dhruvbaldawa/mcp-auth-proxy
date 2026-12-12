@@ -8,6 +8,7 @@ package policy
 import (
 	"encoding/base64"
 	"net/http"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -23,20 +24,28 @@ var (
 	errHeaderMismatch  = &jsonrpc.Error{Code: jsonrpc.CodeHeaderMismatch, Message: "header mismatch"}
 )
 
-// MethodAllowed reports whether method matches allow: an exact entry, or a
-// "prefix/*" entry covering any method that starts with "prefix/" and has
-// something after it.
-func MethodAllowed(method string, allow []string) bool {
+// MatchMethod returns the allow entry that admits method: the method itself
+// when allow lists it exactly, else the first "prefix/*" entry covering a
+// method that starts with "prefix/" and has something after it. ok is false
+// when no entry admits it. This is the one method glob: the policy decision
+// and the bounded telemetry label (obs.MethodLabel) both use it.
+func MatchMethod(method string, allow []string) (entry string, ok bool) {
+	if slices.Contains(allow, method) {
+		return method, true
+	}
 	for _, a := range allow {
-		if a == method {
-			return true
-		}
-		if prefix, ok := strings.CutSuffix(a, "*"); ok && strings.HasSuffix(prefix, "/") &&
+		if prefix, glob := strings.CutSuffix(a, "*"); glob && strings.HasSuffix(prefix, "/") &&
 			len(method) > len(prefix) && strings.HasPrefix(method, prefix) {
-			return true
+			return a, true
 		}
 	}
-	return false
+	return "", false
+}
+
+// MethodAllowed reports whether some allow entry admits method (MatchMethod).
+func MethodAllowed(method string, allow []string) bool {
+	_, ok := MatchMethod(method, allow)
+	return ok
 }
 
 // ToolAllowed reports whether the route permits the named tool. A nil

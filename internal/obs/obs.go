@@ -12,8 +12,9 @@ package obs
 
 import (
 	"context"
-	"strings"
 	"time"
+
+	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/policy"
 )
 
 // Labels used in place of values outside an allowlist.
@@ -73,20 +74,14 @@ func (Nop) Rotation(bool) {}
 // Ready does nothing.
 func (Nop) Ready(bool) {}
 
-// MethodLabel returns method if allow lists it exactly, the matching
-// "prefix/*" pattern if one covers it, and DeniedLabel otherwise. A wildcard
-// match yields the pattern, not the method, so the label set stays the size
-// of the allowlist.
+// MethodLabel returns the allow entry that admits method under the policy's
+// glob (policy.MatchMethod): method itself for an exact entry, the "prefix/*"
+// pattern for a wildcard match, and DeniedLabel when the policy denies it. A
+// wildcard match yields the pattern, not the method, so the label set stays
+// the size of the allowlist.
 func MethodLabel(method string, allow []string) string {
-	for _, a := range allow {
-		if a == method {
-			return method
-		}
-	}
-	for _, a := range allow {
-		if prefix, ok := strings.CutSuffix(a, "*"); ok && strings.HasSuffix(prefix, "/") && strings.HasPrefix(method, prefix) {
-			return a
-		}
+	if entry, ok := policy.MatchMethod(method, allow); ok {
+		return entry
 	}
 	return DeniedLabel
 }
