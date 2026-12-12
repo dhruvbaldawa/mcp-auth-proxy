@@ -1,0 +1,61 @@
+// ABOUTME: CLI entry point for mcp-auth-proxy: subcommand dispatch and usage.
+// ABOUTME: serve and consent are stubs until their milestone commits land.
+
+// Command mcp-auth-proxy is a credential-injecting, allowlisting reverse proxy
+// for remote MCP servers. main only wires; dispatch lives in run.
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+)
+
+// version is set at build time with -ldflags "-X main.version=<v>".
+var version = "dev"
+
+const (
+	exitOK    = 0
+	exitError = 1
+	exitUsage = 2
+)
+
+// main wires process args and streams into run and exits with its code.
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// run dispatches a subcommand and returns the process exit code.
+// stdout is reserved for machine-readable output (consent's JSON);
+// all human-facing text goes to stderr.
+func run(args []string, _, stderr io.Writer) int {
+	if len(args) == 0 {
+		usage(stderr)
+		return exitUsage
+	}
+	switch args[0] {
+	case "serve", "consent":
+		_, _ = fmt.Fprintf(stderr, "mcp-auth-proxy: %s: not implemented\n", args[0])
+		return exitError
+	case "-h", "-help", "--help", "help":
+		usage(stderr)
+		return exitOK
+	default:
+		_, _ = fmt.Fprintf(stderr, "mcp-auth-proxy: unknown subcommand %q\n", args[0])
+		usage(stderr)
+		return exitUsage
+	}
+}
+
+// usage writes the version banner and subcommand list to w.
+func usage(w io.Writer) {
+	_, _ = fmt.Fprintf(w, `mcp-auth-proxy %s
+
+Usage:
+  mcp-auth-proxy <subcommand> [flags]
+
+Subcommands:
+  serve     run the proxy
+  consent   obtain an upstream OAuth refresh token (run on a laptop)
+`, version)
+}
