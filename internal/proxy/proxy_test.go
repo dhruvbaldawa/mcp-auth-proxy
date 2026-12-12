@@ -1,0 +1,914 @@
+// ABOUTME: Behaviour tests for the skeleton proxy against a recording fake
+// ABOUTME: upstream: auth, injection, allowlists, 401 retry, errors, streaming, limits.
+
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/credential"
+	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/testutil"
+)
+
+func TestInjectsStaticCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name, header, want string
+	}{
+		{"default Authorization", "", "Bearer " + fakeStatic},
+		{"custom header", "X-Api-Key", fakeStatic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newUpstream(t, ok)
+			cfg := staticConfig(up.url(), tc.header)
+			hn := newHarness(t, cfg, static(cfg), nil)
+			res, body := hn.post(func(r *http.Request) {
+				r.Header.Set("X-Api-Key", "caller-supplied-key-value")
+			})
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d body %q", res.StatusCode, body)
+			}
+			reqs := up.requests()
+			if len(reqs) != 1 {
+				t.Fatalf("upstream requests = %d", len(reqs))
+			}
+			name := cmpOr(tc.header, "Authorization")
+			if got := reqs[0].header.Values(name); len(got) != 1 || got[0] != tc.want {
+				t.Fatalf("upstream %s has %d values, want exactly the configured credential", name, len(got))
+			}
+			if tc.header != "" && reqs[0].header.Get("Authorization") != "" {
+				t.Fatal("inbound Authorization reached the upstream")
+			}
+		})
+	}
+}
+
+// cmpOr returns a unless it is empty, else b.
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func TestInjectsOAuth2Credential(t *testing.T) {
+	up := newUpstream(t, ok)
+	ep := newTokenEndpoint(t, mints)
+	hn := newHarness(t, oauthConfig(up.url(), ep.srv.URL), minted(ep.srv.URL), nil)
+	for range 3 {
+		if res, body := hn.post(nil); res.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d body %q", res.StatusCode, body)
+		}
+	}
+	for i, r := range up.requests() {
+		if r.header.Get("Authorization") != "Bearer "+accessToken(1) {
+			t.Fatalf("request %d: upstream did not get the minted access token", i)
+		}
+	}
+	if ep.count() != 1 {
+		t.Fatalf("token requests = %d, want 1 (mint, then reuse)", ep.count())
+	}
+}
+
+func TestInboundBearer(t *testing.T) {
+	up := newUpstream(t, ok)
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	for _, tc := range []struct {
+		name string
+		auth []string
+	}{
+		{"missing", nil},
+		{"wrong", []string{"Bearer wrong-inbound-token-0001"}},
+		{"prefix of the right token", []string{"Bearer " + fakeInbound[:len(fakeInbound)-1]}},
+		{"right token, wrong scheme", []string{"Basic " + fakeInbound}},
+		{"bare token", []string{fakeInbound}},
+		{"empty bearer", []string{"Bearer "}},
+		{"duplicate, both right", []string{"Bearer " + fakeInbound, "Bearer " + fakeInbound}},
+		{"duplicate, one wrong", []string{"Bearer " + fakeInbound, "Bearer wrong-inbound-token-0001"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, body := hn.post(func(r *http.Request) { r.Header["Authorization"] = tc.auth })
+			wantFailure(t, res, body, http.StatusUnauthorized, failUnauthorized)
+			if res.Header.Get("WWW-Authenticate") != "" {
+				t.Fatal("401 carries WWW-Authenticate")
+			}
+		})
+	}
+	if n := len(up.requests()); n != 0 {
+		t.Fatalf("upstream saw %d requests from unauthenticated callers", n)
+	}
+	t.Run("right token, any scheme case", func(t *testing.T) {
+		res, _ := hn.post(func(r *http.Request) { r.Header.Set("Authorization", "bearer "+fakeInbound) })
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d", res.StatusCode)
+		}
+	})
+	t.Run("unknown path needs the bearer first", func(t *testing.T) {
+		res, body := hn.do(http.MethodPost, "/nope", "{}", func(r *http.Request) { r.Header.Del("Authorization") })
+		wantFailure(t, res, body, http.StatusUnauthorized, failUnauthorized)
+		res, body = hn.do(http.MethodPost, "/nope", "{}", nil)
+		wantFailure(t, res, body, http.StatusNotFound, failNotFound)
+	})
+}
+
+func TestOutboundRequestIsBuiltFromAllowlist(t *testing.T) {
+	up := newUpstream(t, ok)
+	cfg := staticConfig(up.url(), "X-Api-Key")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	upHost := strings.TrimPrefix(up.srv.URL, "http://")
+	const body = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"x"}}`
+
+	res, rbody := hn.do(http.MethodPost, "/mcp/?target=evil&x=1", body, func(r *http.Request) {
+		r.Host = "evil.example"
+		r.Header.Set("Content-Type", "application/json; charset=UTF-8")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		r.Header.Set("Mcp-Session-Id", "session-abc")
+		r.Header.Set("MCP-Protocol-Version", "2025-06-18")
+		r.Header.Set("Mcp-Name", "x")
+		r.Header.Set("Last-Event-ID", "41")
+		// Named in Connection, so hop-by-hop: never forwarded.
+		r.Header.Set("Mcp-Method", "tools/call")
+		r.Header.Set("Connection", "Mcp-Method")
+		r.Header.Set("X-Api-Key", "caller-supplied-key-value")
+		r.Header["X_Api_Key"] = []string{"caller-supplied-key-value"}
+		r.Header.Set("X-Forwarded-For", "10.6.6.6")
+		r.Header.Set("X-Forwarded-Host", "evil.example")
+		r.Header.Set("Forwarded", "for=10.6.6.6")
+		r.Header.Set("Cookie", "session=caller-cookie")
+		r.Header.Set("X-HTTP-Method-Override", "DELETE")
+		r.Header.Set("Accept-Encoding", "gzip, br")
+		r.Header.Set("Proxy-Authorization", "Basic caller-proxy-auth")
+		r.Header.Set("Traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d body %q", res.StatusCode, rbody)
+	}
+	reqs := up.requests()
+	if len(reqs) != 1 {
+		t.Fatalf("upstream requests = %d", len(reqs))
+	}
+	got := reqs[0]
+	if got.method != http.MethodPost || got.host != upHost || got.path != "/mcp/v1" || got.rawQuery != "" {
+		t.Fatalf("upstream saw %s host=%q path=%q query=%q; want POST to exactly the upstream URL",
+			got.method, got.host, got.path, got.rawQuery)
+	}
+	if got.body != body {
+		t.Fatalf("upstream body = %q", got.body)
+	}
+	want := http.Header{
+		"Accept":               {"application/json, text/event-stream"},
+		"Content-Type":         {"application/json"},
+		"Mcp-Session-Id":       {"session-abc"},
+		"Mcp-Protocol-Version": {"2025-06-18"},
+		"Mcp-Name":             {"x"},
+		"Last-Event-Id":        {"41"},
+		"X-Api-Key":            {fakeStatic},
+		"Content-Length":       {strconv.Itoa(len(body))},
+	}
+	if !headersEqual(got.header, want) {
+		t.Fatalf("upstream headers = %v, want exactly %v", keys(got.header), keys(want))
+	}
+
+	t.Run("Mcp-Method is forwarded when not hop-by-hop", func(t *testing.T) {
+		hn.post(func(r *http.Request) { r.Header.Set("Mcp-Method", "tools/list") })
+		reqs := up.requests()
+		if reqs[len(reqs)-1].header.Get("Mcp-Method") != "tools/list" {
+			t.Fatal("Mcp-Method was not forwarded")
+		}
+	})
+}
+
+// headersEqual compares header sets exactly.
+func headersEqual(a, b http.Header) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range b {
+		if !slices.Equal(a[k], v) {
+			return false
+		}
+	}
+	return true
+}
+
+// keys returns the sorted header names (values are not printed: one is a fake credential).
+func keys(h http.Header) []string {
+	var ks []string
+	for k := range h {
+		ks = append(ks, k)
+	}
+	slices.Sort(ks)
+	return ks
+}
+
+func TestRepeatedForwardedHeaderRejected(t *testing.T) {
+	up := newUpstream(t, ok)
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	for _, name := range forwardedRequestHeaders {
+		t.Run(name, func(t *testing.T) {
+			res, body := hn.post(func(r *http.Request) {
+				r.Header.Set(name, "application/json")
+				r.Header.Add(name, "application/json")
+			})
+			wantFailure(t, res, body, http.StatusBadRequest, failHeader)
+		})
+	}
+	if n := len(up.requests()); n != 0 {
+		t.Fatalf("upstream saw %d requests", n)
+	}
+}
+
+func TestPostContentTypeGate(t *testing.T) {
+	up := newUpstream(t, ok)
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	for _, ct := range []string{"", "text/plain", "application/json; charset=latin1", "application/json; foo=bar", "application/jsonx"} {
+		res, body := hn.post(func(r *http.Request) { r.Header.Set("Content-Type", ct) })
+		wantFailure(t, res, body, http.StatusUnsupportedMediaType, failContentType)
+	}
+	if n := len(up.requests()); n != 0 {
+		t.Fatalf("upstream saw %d requests", n)
+	}
+}
+
+func TestHTTPMethodGate(t *testing.T) {
+	up := newUpstream(t, ok)
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	for _, m := range []string{http.MethodPut, http.MethodPatch, http.MethodOptions, http.MethodHead, http.MethodGet, "PROPFIND"} {
+		t.Run(m, func(t *testing.T) {
+			res, body := hn.do(m, "/mcp", "", nil)
+			if res.StatusCode != http.StatusMethodNotAllowed {
+				t.Fatalf("status = %d", res.StatusCode)
+			}
+			if m != http.MethodHead {
+				wantFailure(t, res, body, http.StatusMethodNotAllowed, failMethod)
+			}
+			if res.Header.Get("Allow") != "POST, DELETE" {
+				t.Fatalf("Allow = %q", res.Header.Get("Allow"))
+			}
+		})
+	}
+	if n := len(up.requests()); n != 0 {
+		t.Fatalf("upstream saw %d requests", n)
+	}
+}
+
+func TestGetAndDeleteForwardedWithEmptyBody(t *testing.T) {
+	up := newUpstream(t, ok)
+	cfg := staticConfig(up.url(), "")
+	cfg.Routes[0].AllowGetStream = true
+	hn := newHarness(t, cfg, static(cfg), nil)
+	for _, m := range []string{http.MethodGet, http.MethodDelete} {
+		res, body := hn.do(m, "/mcp", `{"smuggled":"body"}`, func(r *http.Request) {
+			r.Header.Set("Mcp-Session-Id", "session-abc")
+			r.Header.Set("Content-Type", "application/json")
+		})
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("%s status = %d body %q", m, res.StatusCode, body)
+		}
+	}
+	reqs := up.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("upstream requests = %d", len(reqs))
+	}
+	for i, m := range []string{http.MethodGet, http.MethodDelete} {
+		r := reqs[i]
+		if r.method != m || r.body != "" || r.header.Get("Content-Length") != "" || r.header.Get("Content-Type") != "" {
+			t.Fatalf("%s reached upstream as %s with body %q, Content-Length %q, Content-Type %q",
+				m, r.method, r.body, r.header.Get("Content-Length"), r.header.Get("Content-Type"))
+		}
+		if r.header.Get("Mcp-Session-Id") != "session-abc" {
+			t.Fatalf("%s lost Mcp-Session-Id", m)
+		}
+	}
+	res, _ := hn.do(http.MethodPut, "/mcp", "", nil)
+	if res.Header.Get("Allow") != "GET, POST, DELETE" {
+		t.Fatalf("Allow with get stream = %q", res.Header.Get("Allow"))
+	}
+}
+
+func TestBodyCap(t *testing.T) {
+	up := newUpstream(t, ok)
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	res, body := hn.do(http.MethodPost, "/mcp", strings.Repeat("a", MaxBody+1), nil)
+	wantFailure(t, res, body, http.StatusRequestEntityTooLarge, failTooLarge)
+	if n := len(up.requests()); n != 0 {
+		t.Fatalf("an oversized body reached the upstream (%d requests)", n)
+	}
+	exact := strings.Repeat("b", MaxBody)
+	if res, _ := hn.do(http.MethodPost, "/mcp", exact, nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("a body of exactly MaxBody got %d", res.StatusCode)
+	}
+	if reqs := up.requests(); len(reqs) != 1 || reqs[0].body != exact {
+		t.Fatal("the MaxBody request was not forwarded intact")
+	}
+}
+
+func TestExactRouteMatch(t *testing.T) {
+	up := newUpstream(t, ok)
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	for _, p := range []string{"/mcp", "/mcp/"} {
+		if res, _ := hn.do(http.MethodPost, p, "{}", nil); res.StatusCode != http.StatusOK {
+			t.Fatalf("%s got %d", p, res.StatusCode)
+		}
+	}
+	for _, p := range []string{"/mcp/x", "/mcpx", "/", "/mcp//", "/MCP"} {
+		res, body := hn.do(http.MethodPost, p, "{}", nil)
+		wantFailure(t, res, body, http.StatusNotFound, failNotFound)
+	}
+	if n := len(up.requests()); n != 2 {
+		t.Fatalf("upstream requests = %d, want 2", n)
+	}
+}
+
+func TestUpstream401ForcesOneRefreshAndOneRetry(t *testing.T) {
+	t.Run("still 401 after the retry gives 502", func(t *testing.T) {
+		up := newUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="https://evil.example/.well-known/oauth-protected-resource"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"isError":true}}`)
+		})
+		ep := newTokenEndpoint(t, mints)
+		hn := newHarness(t, oauthConfig(up.url(), ep.srv.URL), minted(ep.srv.URL), nil)
+		res, body := hn.post(nil)
+		wantFailure(t, res, body, http.StatusBadGateway, failUnauthorizedUp)
+		if res.Header.Get("WWW-Authenticate") != "" {
+			t.Fatal("the upstream's OAuth challenge reached the caller")
+		}
+		if ep.count() != 2 {
+			t.Fatalf("token requests = %d, want mint + exactly one forced refresh", ep.count())
+		}
+		reqs := up.requests()
+		if len(reqs) != 2 {
+			t.Fatalf("upstream requests = %d, want the original and exactly one retry", len(reqs))
+		}
+		if reqs[0].header.Get("Authorization") != "Bearer "+accessToken(1) || reqs[1].header.Get("Authorization") != "Bearer "+accessToken(2) {
+			t.Fatal("the retry did not carry the refreshed access token")
+		}
+		if reqs[1].body != reqs[0].body || reqs[1].body == "" {
+			t.Fatal("the retry did not resend the buffered body")
+		}
+		t.Run("a second request within the force interval does not refresh again", func(t *testing.T) {
+			res, body := hn.post(nil)
+			wantFailure(t, res, body, http.StatusBadGateway, failUnauthorizedUp)
+			if ep.count() != 2 || len(up.requests()) != 3 {
+				t.Fatalf("token requests = %d, upstream = %d; want 2 and 3", ep.count(), len(up.requests()))
+			}
+		})
+	})
+
+	t.Run("200 after the retry is relayed", func(t *testing.T) {
+		up := newUpstream(t, func(n int, w http.ResponseWriter, r *http.Request) {
+			if n == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			ok(n, w, r)
+		})
+		ep := newTokenEndpoint(t, mints)
+		hn := newHarness(t, oauthConfig(up.url(), ep.srv.URL), minted(ep.srv.URL), nil)
+		if res, body := hn.post(nil); res.StatusCode != http.StatusOK || !strings.Contains(body, `"result"`) {
+			t.Fatalf("status = %d body %q", res.StatusCode, body)
+		}
+		if reqs := up.requests(); len(reqs) != 2 || reqs[1].header.Get("Authorization") != "Bearer "+accessToken(2) {
+			t.Fatal("the retry did not use the refreshed token")
+		}
+	})
+
+	t.Run("static credential: no refresh, no retry, 502", func(t *testing.T) {
+		up := newUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			w.WriteHeader(http.StatusUnauthorized)
+		})
+		cfg := staticConfig(up.url(), "")
+		hn := newHarness(t, cfg, static(cfg), nil)
+		res, body := hn.post(nil)
+		wantFailure(t, res, body, http.StatusBadGateway, failUnauthorizedUp)
+		if res.Header.Get("WWW-Authenticate") != "" || len(up.requests()) != 1 {
+			t.Fatalf("WWW-Authenticate=%q upstream=%d", res.Header.Get("WWW-Authenticate"), len(up.requests()))
+		}
+	})
+
+	t.Run("refresh fails: 502 credential error", func(t *testing.T) {
+		up := newUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
+		ep := newTokenEndpoint(t, func(n int) (int, string) {
+			if n == 1 {
+				return mints(1)
+			}
+			return http.StatusBadRequest, `{"error":"invalid_grant","error_description":"` + fakeRefresh + ` revoked"}`
+		})
+		hn := newHarness(t, oauthConfig(up.url(), ep.srv.URL), minted(ep.srv.URL), nil)
+		res, body := hn.post(nil)
+		wantFailure(t, res, body, http.StatusBadGateway, failCredential)
+		if len(up.requests()) != 1 {
+			t.Fatalf("upstream requests = %d, want 1 (no retry after a failed refresh)", len(up.requests()))
+		}
+		res, body = hn.do(http.MethodGet, "/readyz", "", nil)
+		if res.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, `"ready":false`) {
+			t.Fatalf("/readyz after invalid_grant = %d %q", res.StatusCode, body)
+		}
+	})
+}
+
+// fakeSource is a Source whose ForceRefresh answer is fixed, for the gate
+// outcomes a real source only reaches under races or timing.
+type fakeSource struct {
+	mu       sync.Mutex
+	gen      credential.Generation
+	forceErr error
+	forces   int
+}
+
+func (f *fakeSource) Mint(context.Context) error { return nil }
+func (f *fakeSource) Apply(_ context.Context, r *http.Request) (credential.Generation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r.Header.Set("Authorization", "Bearer "+accessToken(int(f.gen)))
+	return f.gen, nil
+}
+func (f *fakeSource) ForceRefresh(context.Context, credential.Generation) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forces++
+	if errors.Is(f.forceErr, credential.ErrStaleGeneration) {
+		f.gen++ // another request already replaced the token
+	}
+	return f.forceErr
+}
+func (f *fakeSource) Ready() bool       { return true }
+func (f *fakeSource) Needles() []string { return nil }
+
+func TestForceRefreshGateOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantCalls int
+		want      failure
+	}{
+		{"stale generation retries with the current token", credential.ErrStaleGeneration, 2, failUnauthorizedUp},
+		{"rate limited does not retry", credential.ErrForceRateLimited, 1, failUnauthorizedUp},
+		{"transport failure does not retry", credential.ErrTransport, 1, failCredential},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
+			src := &fakeSource{gen: 1, forceErr: tc.err}
+			hn := newHarness(t, staticConfig(up.url(), ""), func(*testutil.Hygiene) credential.Source { return src }, nil)
+			res, body := hn.post(nil)
+			wantFailure(t, res, body, http.StatusBadGateway, tc.want)
+			reqs := up.requests()
+			if len(reqs) != tc.wantCalls || src.forces != 1 {
+				t.Fatalf("upstream requests = %d, forces = %d; want %d and 1", len(reqs), src.forces, tc.wantCalls)
+			}
+			if tc.wantCalls == 2 && reqs[1].header.Get("Authorization") != "Bearer "+accessToken(2) {
+				t.Fatal("the retry after a stale generation did not use the current token")
+			}
+		})
+	}
+}
+
+func TestUpstreamRedirectBecomes502(t *testing.T) {
+	var targetHits int
+	var mu sync.Mutex
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		mu.Lock()
+		targetHits++
+		mu.Unlock()
+	}))
+	t.Cleanup(target.Close)
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect, http.StatusNotModified} {
+		up := newUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", target.URL+"/steal")
+			w.WriteHeader(code)
+		})
+		cfg := staticConfig(up.url(), "")
+		hn := newHarness(t, cfg, static(cfg), nil)
+		res, body := hn.post(nil)
+		wantFailure(t, res, body, http.StatusBadGateway, failRedirect)
+		if res.Header.Get("Location") != "" {
+			t.Fatalf("%d: Location reached the caller", code)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if targetHits != 0 {
+		t.Fatalf("redirect target got %d requests", targetHits)
+	}
+}
+
+func TestInvalidGrantAtStartup(t *testing.T) {
+	up := newUpstream(t, ok)
+	ep := newTokenEndpoint(t, func(int) (int, string) {
+		return http.StatusBadRequest, `{"error":"invalid_grant"}`
+	})
+	hn := newHarness(t, oauthConfig(up.url(), ep.srv.URL), minted(ep.srv.URL), nil)
+	res, body := hn.post(nil)
+	wantFailure(t, res, body, http.StatusBadGateway, failCredential)
+	if len(up.requests()) != 0 {
+		t.Fatal("a request without a credential reached the upstream")
+	}
+	res, body = hn.do(http.MethodGet, "/readyz", "", func(r *http.Request) { r.Header.Del("Authorization") })
+	if res.StatusCode != http.StatusServiceUnavailable || body != `{"ready":false,"rotated":false,"persisted":false}`+"\n" {
+		t.Fatalf("/readyz = %d %q", res.StatusCode, body)
+	}
+	if ep.count() != 1 {
+		t.Fatalf("token requests = %d, want 1 (invalid_grant is terminal)", ep.count())
+	}
+}
+
+func TestHealthAndReadiness(t *testing.T) {
+	up := newUpstream(t, ok)
+	cfg := staticConfig(up.url(), "")
+	for _, tc := range []struct {
+		name               string
+		rotated, persisted bool
+	}{{"no rotation", false, false}, {"rotated, persisted", true, true}, {"rotated, not persisted", true, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			hn := newHarness(t, cfg, static(cfg), func(d *Deps) {
+				d.Rotation = func() (bool, bool) { return tc.rotated, tc.persisted }
+			})
+			noAuth := func(r *http.Request) { r.Header.Del("Authorization") }
+			res, body := hn.do(http.MethodGet, "/healthz", "", noAuth)
+			if res.StatusCode != http.StatusOK || body != "ok\n" {
+				t.Fatalf("/healthz = %d %q", res.StatusCode, body)
+			}
+			if !strings.Contains(hn.h.Output(), `"decision":"health"`) {
+				t.Fatal("health request not logged with decision health")
+			}
+			res, body = hn.do(http.MethodGet, "/readyz", "", noAuth)
+			var got map[string]bool
+			if err := json.Unmarshal([]byte(body), &got); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]bool{"ready": true, "rotated": tc.rotated, "persisted": tc.persisted}
+			if res.StatusCode != http.StatusOK || len(got) != 3 || got["ready"] != want["ready"] ||
+				got["rotated"] != want["rotated"] || got["persisted"] != want["persisted"] {
+				t.Fatalf("/readyz = %d %v, want 200 %v", res.StatusCode, got, want)
+			}
+		})
+	}
+}
+
+func TestResponseHeadersAllowlisted(t *testing.T) {
+	up := newUpstream(t, func(_ int, w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Type", "application/json")
+		h.Set("Mcp-Session-Id", "echo-"+r.Header.Get("Mcp-Session-Id"))
+		h.Set("MCP-Protocol-Version", r.Header.Get("MCP-Protocol-Version"))
+		h.Set("WWW-Authenticate", "Bearer")
+		h.Set("Set-Cookie", "upstream=cookie")
+		h.Set("Location", "https://evil.example/")
+		h.Set("Link", "<https://evil.example/>; rel=preload")
+		h.Set("X-Upstream-Internal", "1")
+		h.Set("Trailer", "X-Upstream-Trailer")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+		h.Set("X-Upstream-Trailer", "t")
+		h.Set(http.TrailerPrefix+"X-Undeclared-Trailer", "u")
+	})
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	res, _ := hn.post(func(r *http.Request) {
+		r.Header.Set("Mcp-Session-Id", "s-1")
+		r.Header.Set("MCP-Protocol-Version", "2026-07-28")
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", res.StatusCode)
+	}
+	if res.Header.Get("Mcp-Session-Id") != "echo-s-1" || res.Header.Get("MCP-Protocol-Version") != "2026-07-28" {
+		t.Fatal("session or protocol header did not pass both ways")
+	}
+	for k := range res.Header {
+		switch k {
+		case "Content-Type", "Mcp-Session-Id", "Mcp-Protocol-Version", "Date", "Content-Length":
+		default:
+			t.Errorf("response header %s reached the caller", k)
+		}
+	}
+	if len(res.Trailer) != 0 {
+		t.Errorf("trailers reached the caller: %v", keys(res.Trailer))
+	}
+}
+
+func TestRepeatedResponseHeaderBecomes502(t *testing.T) {
+	up := newUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add("Mcp-Session-Id", "a")
+		w.Header().Add("Mcp-Session-Id", "b")
+	})
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	res, body := hn.post(nil)
+	wantFailure(t, res, body, http.StatusBadGateway, failRespHeader)
+}
+
+func TestEncodedResponseBecomes502(t *testing.T) {
+	up := newUpstream(t, func(_ int, w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept-Encoding") != "" {
+			t.Error("Accept-Encoding reached the upstream")
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = io.WriteString(w, "\x1f\x8b not really gzip")
+	})
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	res, body := hn.post(func(r *http.Request) { r.Header.Set("Accept-Encoding", "gzip") })
+	wantFailure(t, res, body, http.StatusBadGateway, failEncoding)
+}
+
+func TestEarlyHintsNotRelayed(t *testing.T) {
+	up := newUpstream(t, func(n int, w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", "<https://evil.example/x>; rel=preload")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del("Link")
+		ok(n, w, r)
+	})
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), nil)
+	var got1xx []int
+	trace := &httptrace.ClientTrace{Got1xxResponse: func(code int, _ textproto.MIMEHeader) error {
+		got1xx = append(got1xx, code)
+		return nil
+	}}
+	res, _ := hn.post(func(r *http.Request) { *r = *r.WithContext(httptrace.WithClientTrace(r.Context(), trace)) })
+	if res.StatusCode != http.StatusOK || len(got1xx) != 0 {
+		t.Fatalf("status = %d, 1xx relayed = %v", res.StatusCode, got1xx)
+	}
+}
+
+func TestSSEEventsReachClientOneAtATime(t *testing.T) {
+	release := make(chan struct{})
+	up := newUpstream(t, func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "id: 1\ndata: {\"n\":1}\n\n")
+		http.NewResponseController(w).Flush()
+		select {
+		case <-release: // the client has read event 1
+		case <-time.After(5 * time.Second):
+			return
+		}
+		_, _ = io.WriteString(w, "id: 2\ndata: {\"n\":2}\n\n")
+	})
+	cfg := staticConfig(up.url(), "")
+	cfg.Routes[0].AllowGetStream = true
+	hn := newHarness(t, cfg, static(cfg), nil)
+
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, hn.srv.URL+"/mcp", nil)
+	req.Header.Set("Authorization", "Bearer "+fakeInbound)
+	req.Header.Set("Accept", "text/event-stream")
+	res, err := hn.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("Content-Type = %q", res.Header.Get("Content-Type"))
+	}
+	br := bufio.NewReader(res.Body)
+	readEvent := func() string {
+		var ev strings.Builder
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				t.Fatalf("stream ended early: %v", err)
+			}
+			if line == "\n" {
+				return ev.String()
+			}
+			ev.WriteString(line)
+		}
+	}
+	start := time.Now()
+	if ev := readEvent(); ev != "id: 1\ndata: {\"n\":1}\n" {
+		t.Fatalf("event 1 = %q", ev)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatal("event 1 arrived only after the upstream gave up: the stream was buffered")
+	}
+	close(release)
+	if ev := readEvent(); ev != "id: 2\ndata: {\"n\":2}\n" {
+		t.Fatalf("event 2 = %q", ev)
+	}
+}
+
+func TestSlowHeaderClientCutOff(t *testing.T) {
+	cfg := staticConfig("https://mcp.example/mcp", "")
+	h := testutil.NewHygiene(t)
+	handler, err := New(cfg, fakeInbound, Deps{Credential: credential.NewStatic(*cfg.Credential.Static, fakeStatic), Logger: h.Logger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer("127.0.0.1:0", handler, h.Logger())
+	if srv.ReadHeaderTimeout != 10*time.Second || srv.IdleTimeout != 120*time.Second || srv.MaxHeaderBytes != 64<<10 || srv.ErrorLog == nil {
+		t.Fatal("NewServer does not apply the S7 limits")
+	}
+	srv.ReadHeaderTimeout = 200 * time.Millisecond // keep the test fast
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	var d net.Dialer
+	conn, err := d.DialContext(context.Background(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := io.WriteString(conn, "POST /mcp HTTP/1.1\r\nHost: x\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	start := time.Now()
+	_, err = io.ReadAll(conn)
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		t.Fatal("the server kept a connection with unfinished headers open")
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("cut off only after %v", time.Since(start))
+	}
+}
+
+// panicTransport panics with a value that looks like a secret.
+type panicTransport struct{}
+
+func (panicTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	panic("boom: " + fakePanicValue)
+}
+
+func TestHandlerPanicGivesFixed500(t *testing.T) {
+	cfg := staticConfig("https://mcp.example/mcp", "")
+	hn := newHarness(t, cfg, static(cfg), func(d *Deps) { d.Transport = panicTransport{} })
+	res, body := hn.post(nil)
+	wantFailure(t, res, body, http.StatusInternalServerError, failPanic)
+	if strings.Contains(body, "goroutine") || strings.Contains(hn.h.Output(), "goroutine") {
+		t.Fatal("a stack trace was written")
+	}
+	if !strings.Contains(hn.h.Output(), `"decision":"panic"`) {
+		t.Fatal("the request line does not record the panic")
+	}
+	// The server keeps serving.
+	if res, _ := hn.do(http.MethodGet, "/healthz", "", nil); res.StatusCode != http.StatusOK {
+		t.Fatal("server unhealthy after a panic")
+	}
+}
+
+func TestConcurrencyCap(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	up := newUpstream(t, func(n int, w http.ResponseWriter, r *http.Request) {
+		if n == 1 {
+			close(entered)
+			<-release
+		}
+		ok(n, w, r)
+	})
+	t.Cleanup(unblock) // registered after the upstream's Close, so it runs first
+	cfg := staticConfig(up.url(), "")
+	hn := newHarness(t, cfg, static(cfg), func(d *Deps) { d.MaxConcurrent = 1 })
+	done := make(chan int)
+	go func() {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, hn.srv.URL+"/mcp", strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+fakeInbound)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := hn.srv.Client().Do(req)
+		if err != nil {
+			done <- 0
+			return
+		}
+		_ = res.Body.Close()
+		done <- res.StatusCode
+	}()
+	<-entered
+	res, body := hn.post(nil)
+	wantFailure(t, res, body, http.StatusServiceUnavailable, failOverloaded)
+	if res, _ := hn.do(http.MethodGet, "/healthz", "", nil); res.StatusCode != http.StatusOK {
+		t.Fatal("/healthz is subject to the concurrency cap")
+	}
+	unblock()
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("in-flight request = %d", code)
+	}
+	if res, _ := hn.post(nil); res.StatusCode != http.StatusOK {
+		t.Fatal("the slot was not released")
+	}
+}
+
+func TestRequestLogAndObserver(t *testing.T) {
+	up := newUpstream(t, ok)
+	long := "/" + strings.Repeat("r", 140)
+	cfg := staticConfig(up.url(), "")
+	cfg.Routes[0].Prefix = long
+	hn := newHarness(t, cfg, static(cfg), nil)
+	if res, _ := hn.do(http.MethodPost, long, "{}", nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", res.StatusCode)
+	}
+	var line map[string]any
+	for l := range strings.SplitSeq(hn.h.Output(), "\n") {
+		if strings.Contains(l, `"msg":"request"`) {
+			if err := json.Unmarshal([]byte(l), &line); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	if line == nil {
+		t.Fatal("no request log line")
+	}
+	wantRoute := long[:MaxLoggedName]
+	if line["route"] != wantRoute || line["method"] != "" || line["tool"] != "" || line["decision"] != "forwarded" ||
+		line["status"] != float64(200) || line["upstream_status"] != float64(200) {
+		t.Fatalf("request line = %v", line)
+	}
+	if _, ok := line["latency_ms"].(float64); !ok {
+		t.Fatal("request line lacks latency_ms")
+	}
+	for k := range line {
+		switch k {
+		case "time", "level", "msg", "route", "method", "tool", "decision", "status", "upstream_status", "latency_ms":
+		default:
+			t.Errorf("request line has unexpected field %q", k)
+		}
+	}
+	want := []obsEvent{
+		{kind: "request_start", route: long},
+		{kind: "upstream_start", route: long},
+		{kind: "upstream_end", route: long, status: 200},
+		{kind: "request_end", route: long, decision: "forwarded", status: 200},
+	}
+	if got := hn.obs.snapshot(); !slices.Equal(got, want) {
+		t.Fatalf("observer events = %v, want %v", got, want)
+	}
+}
+
+func TestCredentialTransportRefusesOtherOrigins(t *testing.T) {
+	var calls int
+	base := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	src := &fakeSource{gen: 1}
+	up, _ := url.Parse("https://mcp.example/mcp")
+	tr := &credentialTransport{base: base, cred: src, origin: origin(up), obs: (&recorder{}), now: time.Now}
+	for _, target := range []string{
+		"https://evil.example/mcp", "http://mcp.example/mcp", "https://mcp.example:8443/mcp", "https://mcp.example.evil/mcp",
+	} {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, target, nil)
+		res, err := tr.RoundTrip(req)
+		if err == nil {
+			_ = res.Body.Close()
+			t.Fatalf("%s: credential transport sent to another origin", target)
+		}
+		if req.Header.Get("Authorization") != "" {
+			t.Fatalf("%s: credential applied to the caller's request", target)
+		}
+	}
+	for _, target := range []string{"https://mcp.example/mcp", "https://MCP.example:443/mcp"} {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, target, nil)
+		res, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("%s: %v", target, err)
+		}
+		_ = res.Body.Close()
+	}
+	if calls != 2 {
+		t.Fatalf("base transport calls = %d, want 2", calls)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestStaticCredentialHeaderMustNotBeReserved(t *testing.T) {
+	for _, h := range []string{"Mcp-Session-Id", "mcp-protocol-version", "Host", "Content-Length", "Transfer-Encoding", "Content-Type", "Accept", "Connection"} {
+		cfg := staticConfig("https://mcp.example/mcp", h)
+		if _, err := New(cfg, fakeInbound, Deps{Credential: credential.NewStatic(*cfg.Credential.Static, fakeStatic)}); err == nil {
+			t.Errorf("credential.header %s accepted", h)
+		}
+	}
+	cfg := staticConfig("https://mcp.example/mcp", "X-Api-Key")
+	if _, err := New(cfg, fakeInbound, Deps{Credential: credential.NewStatic(*cfg.Credential.Static, fakeStatic)}); err != nil {
+		t.Fatalf("X-Api-Key rejected: %v", err)
+	}
+}

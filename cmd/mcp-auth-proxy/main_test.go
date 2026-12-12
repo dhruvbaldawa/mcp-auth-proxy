@@ -19,7 +19,7 @@ func TestRunExitCodes(t *testing.T) {
 		{"no subcommand", nil, exitUsage, []string{"Usage:"}},
 		{"unknown subcommand", []string{"bogus"}, exitUsage, []string{`unknown subcommand "bogus"`, "Usage:"}},
 		{"help", []string{"-h"}, exitOK, []string{"Usage:"}},
-		{"serve stub", []string{"serve"}, exitError, []string{"serve: not implemented"}},
+		{"serve without flags", []string{"serve"}, exitUsage, []string{"--config is required"}},
 		{"consent without flags", []string{"consent"}, exitUsage, []string{"--instance is required"}},
 	}
 	for _, tt := range tests {

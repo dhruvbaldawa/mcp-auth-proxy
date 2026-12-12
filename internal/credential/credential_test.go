@@ -103,3 +103,22 @@ func TestNew(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadRefreshTokenExposesEnvelope(t *testing.T) {
+	const tokenURL = "https://oauth.example/token"
+	hn := newHarness(t)
+	e := envelope.Envelope{Instance: "gmail-read", TokenURL: tokenURL, ClientID: fakeClientID, Scopes: []string{"read"}, RefreshToken: fakeRefresh, Seq: 7}
+	rt, err := LoadRefreshToken(baseConfig(tokenURL), config.Secrets{RefreshTokenFile: encodeEnvelope(t, e)})
+	if err = hn.capture(err); err != nil {
+		t.Fatal(err)
+	}
+	if rt.Token != fakeRefresh || rt.Envelope == nil || rt.Envelope.Seq != 7 {
+		t.Fatal("LoadRefreshToken lost the token or the envelope's seq")
+	}
+	wrong := e
+	wrong.Instance = "todoist"
+	_, err = LoadRefreshToken(baseConfig(tokenURL), config.Secrets{RefreshTokenFile: encodeEnvelope(t, wrong)})
+	if !errors.Is(hn.capture(err), envelope.ErrBindingMismatch) {
+		t.Fatalf("unbound envelope error = %v", err)
+	}
+}

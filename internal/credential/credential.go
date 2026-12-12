@@ -125,17 +125,28 @@ func New(cfg config.Config, sec config.Secrets, d Deps) (Source, error) {
 	case config.CredentialStatic:
 		return NewStatic(*cfg.Credential.Static, sec.StaticValue), nil
 	case config.CredentialOAuth2Refresh:
-		rt, err := envelope.ParseRefreshTokenFile([]byte(sec.RefreshTokenFile))
+		rt, err := LoadRefreshToken(cfg, sec)
 		if err != nil {
-			return nil, fmt.Errorf("credential.refresh_token_file: %w", err)
-		}
-		if rt.Envelope != nil {
-			if err := envelope.CheckBinding(*rt.Envelope, cfg); err != nil {
-				return nil, fmt.Errorf("credential.refresh_token_file: %w", err)
-			}
+			return nil, err
 		}
 		return NewOAuth2(*cfg.Credential.OAuth2, sec.ClientSecret, rt.Token, d), nil
 	default:
 		return nil, fmt.Errorf("%w: unknown credential type", config.ErrInvalid)
 	}
+}
+
+// LoadRefreshToken parses the refresh_token_file content as a raw token or a
+// v1 envelope; an envelope must be bound to cfg (envelope.CheckBinding).
+// Callers that need the envelope's seq (rotation) use it before NewOAuth2.
+func LoadRefreshToken(cfg config.Config, sec config.Secrets) (envelope.RefreshToken, error) {
+	rt, err := envelope.ParseRefreshTokenFile([]byte(sec.RefreshTokenFile))
+	if err != nil {
+		return envelope.RefreshToken{}, fmt.Errorf("credential.refresh_token_file: %w", err)
+	}
+	if rt.Envelope != nil {
+		if err := envelope.CheckBinding(*rt.Envelope, cfg); err != nil {
+			return envelope.RefreshToken{}, fmt.Errorf("credential.refresh_token_file: %w", err)
+		}
+	}
+	return rt, nil
 }

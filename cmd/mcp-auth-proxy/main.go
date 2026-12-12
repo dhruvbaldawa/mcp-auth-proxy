@@ -1,14 +1,17 @@
 // ABOUTME: CLI entry point for mcp-auth-proxy: subcommand dispatch and usage.
-// ABOUTME: consent is wired in consent.go; serve is a stub until commit 6.
+// ABOUTME: consent is wired in consent.go and serve in serve.go.
 
 // Command mcp-auth-proxy is a credential-injecting, allowlisting reverse proxy
 // for remote MCP servers. main only wires; dispatch lives in run.
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 )
 
 // version is set at build time with -ldflags "-X main.version=<v>".
@@ -37,8 +40,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "consent":
 		return runConsent(args[1:], stdout, stderr, defaultConsentDeps())
 	case "serve":
-		_, _ = fmt.Fprintf(stderr, "mcp-auth-proxy: %s: not implemented\n", args[0])
-		return exitError
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+		defer stop()
+		return runServe(ctx, args[1:], stdout, stderr, defaultServeDeps())
 	case "-h", "-help", "--help", "help":
 		usage(stderr)
 		return exitOK
