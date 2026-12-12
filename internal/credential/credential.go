@@ -67,10 +67,24 @@ var (
 const (
 	DefaultTokenTimeout = 15 * time.Second
 	ForceInterval       = 30 * time.Second
-	// FailureBackoff is how long after a failed refresh Apply and Mint return
-	// that failure's error instead of sending another token request.
-	FailureBackoff = 5 * time.Second
+	// MinFailureBackoff is how long after a failed refresh Apply and Mint
+	// return that failure's error instead of sending another token request.
+	// Each further consecutive failure doubles the wait, up to
+	// MaxFailureBackoff; a successful refresh resets it.
+	MinFailureBackoff = 5 * time.Second
+	MaxFailureBackoff = 5 * time.Minute
 )
+
+// failureBackoff returns how long to wait before resending the refresh token
+// after the given number of consecutive failed refreshes (at least 1):
+// MinFailureBackoff doubled per further failure, capped at MaxFailureBackoff.
+func failureBackoff(failures int) time.Duration {
+	d := MinFailureBackoff
+	for i := 1; i < failures && d < MaxFailureBackoff; i++ {
+		d *= 2
+	}
+	return min(d, MaxFailureBackoff)
+}
 
 // NewTokenClient returns the HTTP client used for the token endpoint: it never
 // follows redirects (S5), gives up after timeout, and honours proxy settings

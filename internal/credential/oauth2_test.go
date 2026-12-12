@@ -520,7 +520,7 @@ func TestConcurrentApplyCollapsesFailedRefresh(t *testing.T) {
 	}
 }
 
-// Within FailureBackoff of a failed refresh, Apply returns the failure without
+// Within MinFailureBackoff of a first failed refresh, Apply returns the failure without
 // a request; after it, the next Apply retries and recovers.
 func TestFailedRefreshBackoff(t *testing.T) {
 	hn := newHarness(t)
@@ -543,7 +543,7 @@ func TestFailedRefreshBackoff(t *testing.T) {
 		t.Fatalf("Apply = %v, want ErrOAuthError", err)
 	}
 
-	hn.clock.Advance(FailureBackoff - time.Millisecond)
+	hn.clock.Advance(MinFailureBackoff - time.Millisecond)
 	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrOAuthError) {
 		t.Fatalf("Apply within backoff = %v, want ErrOAuthError", err)
 	}
@@ -565,6 +565,217 @@ func TestFailedRefreshBackoff(t *testing.T) {
 	_, _, readies := hn.rec.snapshot()
 	if !slices.Equal(readies, []bool{true, false, true}) {
 		t.Fatalf("observer readies = %v", readies)
+	}
+}
+
+func TestFailureBackoffSchedule(t *testing.T) {
+	cases := []struct {
+		failures int
+		want     time.Duration
+	}{
+		{1, 5 * time.Second},
+		{2, 10 * time.Second},
+		{3, 20 * time.Second},
+		{4, 40 * time.Second},
+		{5, 80 * time.Second},
+		{6, 160 * time.Second},
+		{7, 5 * time.Minute},
+		{8, 5 * time.Minute},
+		{1000, 5 * time.Minute},
+	}
+	for _, tc := range cases {
+		if got := failureBackoff(tc.failures); got != tc.want {
+			t.Errorf("failureBackoff(%d) = %v, want %v", tc.failures, got, tc.want)
+		}
+	}
+}
+
+// timedEndpoint is a token endpoint that records the fake-clock time of each
+// request and answers it with respond(n, w), n being the 1-based request index.
+type timedEndpoint struct {
+	mu    sync.Mutex
+	times []time.Time
+}
+
+func newTimedEndpoint(t *testing.T, clock *fakeClock, respond func(n int, w http.ResponseWriter)) (*timedEndpoint, string) {
+	t.Helper()
+	e := &timedEndpoint{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		e.mu.Lock()
+		e.times = append(e.times, clock.Now())
+		n := len(e.times)
+		e.mu.Unlock()
+		respond(n, w)
+	}))
+	t.Cleanup(srv.Close)
+	return e, srv.URL
+}
+
+func (e *timedEndpoint) requestTimes() []time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]time.Time(nil), e.times...)
+}
+
+// respondJSON writes status and body as a JSON response.
+func respondJSON(w http.ResponseWriter, status int, body string) { jsonHandler(status, body)(w, nil) }
+
+// Consecutive transient failures space token requests 5s, 10s, 20s ... apart,
+// capped at 5 min; calls inside a backoff window fail fast with the class
+// error and send nothing.
+func TestBackoffGrowsAndCapsOnConsecutiveFailures(t *testing.T) {
+	const rounds = 12
+	wantGaps := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second,
+		80 * time.Second, 160 * time.Second, 5 * time.Minute, 5 * time.Minute, 5 * time.Minute,
+		5 * time.Minute, 5 * time.Minute, 5 * time.Minute}
+	cases := []struct {
+		name  string
+		class string
+		want  error
+		fail  func(n int, w http.ResponseWriter)
+	}{
+		{"oauth and 5xx errors", ClassOAuthError, ErrOAuthError, func(n int, w http.ResponseWriter) {
+			if n%2 == 0 {
+				respondJSON(w, http.StatusServiceUnavailable, `oops `+fakeRefresh)
+				return
+			}
+			respondJSON(w, http.StatusBadRequest, `{"error":"invalid_request","error_description":"`+fakeRefresh+`"}`)
+		}},
+		{"transport errors", ClassTransport, ErrTransport, func(int, http.ResponseWriter) {
+			panic(http.ErrAbortHandler) // the server drops the connection
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hn := newHarness(t)
+			ep, tokenURL := newTimedEndpoint(t, hn.clock, tc.fail)
+			s := NewOAuth2(oauthConfig(tokenURL, config.AuthStyleAuto), fakeClientSecret, fakeRefresh, hn.deps(nil))
+
+			if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), tc.want) {
+				t.Fatalf("first Apply = %v, want %v", err, tc.want)
+			}
+			for k := range rounds {
+				hn.clock.Advance(wantGaps[k] - time.Millisecond)
+				before := len(ep.requestTimes())
+				hdr, _, err := applyHeader(t, s)
+				if !errors.Is(hn.capture(err), tc.want) || hdr != "" {
+					t.Fatalf("round %d: Apply inside backoff = %v (header set %v), want %v", k, err, hdr != "", tc.want)
+				}
+				if err := hn.capture(s.Mint(context.Background())); !errors.Is(err, tc.want) {
+					t.Fatalf("round %d: Mint inside backoff = %v, want %v", k, err, tc.want)
+				}
+				if got := len(ep.requestTimes()); got != before {
+					t.Fatalf("round %d: %d token requests inside backoff, want 0", k, got-before)
+				}
+				hn.clock.Advance(time.Millisecond)
+				if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), tc.want) {
+					t.Fatalf("round %d: Apply after backoff = %v, want %v", k, err, tc.want)
+				}
+				if got := len(ep.requestTimes()); got != before+1 {
+					t.Fatalf("round %d: %d token requests after backoff, want 1", k, got-before)
+				}
+			}
+
+			times := ep.requestTimes()
+			var gaps []time.Duration
+			for i := 1; i < len(times); i++ {
+				gaps = append(gaps, times[i].Sub(times[i-1]))
+			}
+			if !slices.Equal(gaps, wantGaps) {
+				t.Fatalf("gaps between token requests = %v, want %v", gaps, wantGaps)
+			}
+			if s.Ready() {
+				t.Fatal("ready after failures")
+			}
+			refreshes, _, _ := hn.rec.snapshot()
+			if len(refreshes) != rounds+1 || slices.ContainsFunc(refreshes, func(c string) bool { return c != tc.class }) {
+				t.Fatalf("observer refreshes = %v, want %d x %s", refreshes, rounds+1, tc.class)
+			}
+			if got := strings.Count(hn.h.Output(), `"class":"`+tc.class+`"`); got != rounds+1 {
+				t.Fatalf("class-only failure log lines = %d, want %d", got, rounds+1)
+			}
+		})
+	}
+}
+
+// A successful refresh resets the backoff: the next failure waits 5s again,
+// not the doubled wait the earlier failures had built up.
+func TestSuccessResetsBackoff(t *testing.T) {
+	hn := newHarness(t)
+	hn.registerTokens(6)
+	ep, tokenURL := newTimedEndpoint(t, hn.clock, func(n int, w http.ResponseWriter) {
+		switch n {
+		case 4: // succeeds with an already-expired token
+			respondJSON(w, http.StatusOK, tokenJSON(accessToken(n), 1, ""))
+		case 6:
+			respondJSON(w, http.StatusOK, tokenJSON(accessToken(n), 3600, ""))
+		default:
+			respondJSON(w, http.StatusServiceUnavailable, `{"error":"temporarily_unavailable"}`)
+		}
+	})
+	s := NewOAuth2(oauthConfig(tokenURL, config.AuthStyleAuto), fakeClientSecret, fakeRefresh, hn.deps(nil))
+
+	// Three failures build the backoff up to 20s.
+	for _, wait := range []time.Duration{0, 5 * time.Second, 10 * time.Second} {
+		hn.clock.Advance(wait)
+		if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrOAuthError) {
+			t.Fatalf("Apply = %v, want ErrOAuthError", err)
+		}
+	}
+	hn.clock.Advance(20 * time.Second)
+	if hdr, gen, err := applyHeader(t, s); err != nil || hdr != "Bearer "+accessToken(4) || gen != 1 {
+		t.Fatalf("Apply after 20s: gen=%d err=%v", gen, hn.capture(err))
+	}
+	// The token is already expired, so this Apply refreshes again and fails.
+	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrOAuthError) {
+		t.Fatalf("Apply = %v, want ErrOAuthError", err)
+	}
+
+	hn.clock.Advance(MinFailureBackoff - time.Millisecond)
+	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrOAuthError) {
+		t.Fatalf("Apply inside the reset backoff = %v, want ErrOAuthError", err)
+	}
+	if got := len(ep.requestTimes()); got != 5 {
+		t.Fatalf("token requests = %d, want 5", got)
+	}
+	hn.clock.Advance(time.Millisecond)
+	if hdr, gen, err := applyHeader(t, s); err != nil || hdr != "Bearer "+accessToken(6) || gen != 2 {
+		t.Fatalf("Apply 5s after the failure that followed a success: gen=%d err=%v", gen, hn.capture(err))
+	}
+	times := ep.requestTimes()
+	if len(times) != 6 || times[5].Sub(times[4]) != MinFailureBackoff {
+		t.Fatalf("requests = %d, last gap = %v, want 6 and %v", len(times), times[len(times)-1].Sub(times[len(times)-2]), MinFailureBackoff)
+	}
+}
+
+// invalid_grant after transient failures is still terminal: the refresh token
+// is never sent again, however long the backoff has run.
+func TestInvalidGrantAfterTransientFailuresIsTerminal(t *testing.T) {
+	hn := newHarness(t)
+	ep, tokenURL := newTimedEndpoint(t, hn.clock, func(n int, w http.ResponseWriter) {
+		if n == 1 {
+			respondJSON(w, http.StatusBadGateway, `{"error":"temporarily_unavailable"}`)
+			return
+		}
+		respondJSON(w, http.StatusBadRequest, `{"error":"invalid_grant"}`)
+	})
+	s := NewOAuth2(oauthConfig(tokenURL, config.AuthStyleAuto), fakeClientSecret, fakeRefresh, hn.deps(nil))
+	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrOAuthError) {
+		t.Fatalf("Apply = %v, want ErrOAuthError", err)
+	}
+	hn.clock.Advance(MinFailureBackoff)
+	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrInvalidGrant) {
+		t.Fatalf("Apply = %v, want ErrInvalidGrant", err)
+	}
+	hn.clock.Advance(10 * MaxFailureBackoff)
+	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrInvalidGrant) {
+		t.Fatalf("Apply long after invalid_grant = %v, want ErrInvalidGrant", err)
+	}
+	if err := hn.capture(s.Mint(context.Background())); !errors.Is(err, ErrInvalidGrant) {
+		t.Fatalf("Mint = %v, want ErrInvalidGrant", err)
+	}
+	if got := len(ep.requestTimes()); got != 2 {
+		t.Fatalf("token requests = %d, want 2: a revoked refresh token must not be resent", got)
 	}
 }
 
@@ -603,7 +814,7 @@ func TestWaiterSharesFailureAfterBackoff(t *testing.T) {
 		s.mu.Unlock()
 		t.Fatalf("refreshLocked = %v, want ErrOAuthError", err)
 	}
-	hn.clock.Advance(FailureBackoff)
+	hn.clock.Advance(MinFailureBackoff)
 	s.mu.Unlock()
 	wg.Wait()
 
@@ -638,7 +849,7 @@ func TestWaiterAfterSuccessIgnoresOldFailure(t *testing.T) {
 	if _, _, err := applyHeader(t, s); !errors.Is(hn.capture(err), ErrOAuthError) {
 		t.Fatalf("Apply = %v, want ErrOAuthError", err)
 	}
-	hn.clock.Advance(FailureBackoff)
+	hn.clock.Advance(MinFailureBackoff)
 
 	s.mu.Lock()
 	errs := make(chan error, 1)

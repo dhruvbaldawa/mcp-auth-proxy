@@ -27,8 +27,9 @@ import (
 // and first rechecks, so concurrent callers with an expired token collapse to
 // one request. Failures collapse too: a caller that waited on mu while an
 // attempt failed returns that attempt's error instead of sending the same
-// refresh token again, and for FailureBackoff after a failure Apply returns it
-// without contacting the endpoint. oauth2.ReuseTokenSource is not used: its
+// refresh token again, and while backing off after a failure (failureBackoff:
+// 5s doubling per consecutive failure to 5 min, reset by a success) Apply
+// returns it without contacting the endpoint. oauth2.ReuseTokenSource is not used: its
 // own mutex queues callers ahead of mu, where they cannot tell that an attempt
 // failed while they waited. ForceRefresh takes mu too and refuses a stale
 // generation or a second force within ForceInterval. A refresh token is
@@ -50,6 +51,7 @@ type OAuth2 struct {
 	forcedBefore bool
 	lastErr      error     // the last attempt's class error; nil after a success
 	lastFailAt   time.Time // when lastErr was recorded
+	failures     int       // consecutive failed attempts; 0 after a success
 
 	attempts atomic.Uint64 // completed token requests; written under mu
 	dead     atomic.Bool   // set by invalid_grant: the grant is gone; never cleared
@@ -129,7 +131,7 @@ func (s *OAuth2) Apply(_ context.Context, req *http.Request) (Generation, error)
 // token returns the current token and its generation, refreshing under mu if
 // it has expired. It returns the last attempt's error without a request when
 // that attempt completed while this caller waited on mu, or failed less than
-// FailureBackoff ago. After invalid_grant it fails at once: the cached access
+// failureBackoff(failures) ago. After invalid_grant it fails at once: the cached access
 // token may be the one the upstream just rejected.
 func (s *OAuth2) token() (minted, error) {
 	if s.dead.Load() {
@@ -144,7 +146,7 @@ func (s *OAuth2) token() (minted, error) {
 	if m := s.cur.Load(); m.tok.Valid() {
 		return *m, nil
 	}
-	if s.lastErr != nil && (s.attempts.Load() != seen || s.now().Sub(s.lastFailAt) < FailureBackoff) {
+	if s.lastErr != nil && (s.attempts.Load() != seen || s.now().Sub(s.lastFailAt) < failureBackoff(s.failures)) {
 		return minted{}, s.lastErr
 	}
 	if err := s.refreshLocked(false); err != nil {
@@ -206,12 +208,13 @@ func (s *OAuth2) refreshLocked(forced bool) error {
 			s.dead.Store(true)
 		}
 		s.lastErr, s.lastFailAt = cerr, s.now()
+		s.failures++
 		s.obs.TokenRefresh(class, forced)
 		s.log.Warn("token refresh failed", "class", class, "forced", forced)
 		s.setReady(false)
 		return cerr
 	}
-	s.lastErr = nil
+	s.lastErr, s.failures = nil, 0
 	// Inject as Bearer whatever token_type the server returned.
 	tok.TokenType = "Bearer"
 	if tok.RefreshToken != sent {
