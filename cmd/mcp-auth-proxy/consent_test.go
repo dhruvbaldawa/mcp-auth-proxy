@@ -169,6 +169,9 @@ func TestConsentRefusals(t *testing.T) {
 		{"malformed auth param", append(cfg, "--provider", "todoist", "--auth-param", "novalue"), exitUsage, "key=value"},
 		{"missing client secret file", []string{"--config", noSeedCfg, "--provider", "google", "--port", "0"}, exitError, "client_secret_file"},
 		{"legacy identity", []string{"--config", badID, "--provider", "todoist"}, exitError, "post-quantum"},
+		{"--force with --recipient", append(cfg, "--provider", "todoist", "--force", "--recipient", fx.id.Recipient().String()), exitUsage, "can't be combined with --recipient"},
+		{"both recipient flags", append(cfg, "--provider", "todoist", "--recipient", fx.id.Recipient().String(), "--recipient-file", "/x"), exitUsage, "mutually exclusive"},
+		{"non-PQ recipient", append(cfg, "--provider", "todoist", "--recipient", "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq"), exitError, "--recipient"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -278,6 +281,31 @@ func TestConsentWritesEncryptedState(t *testing.T) {
 		t.Fatalf("stderr = %q", h.Output())
 	}
 	assertState(t, fx, path)
+}
+
+// TestConsentRecipientWithoutIdentity: with --recipient, consent seals to
+// the given recipient and never reads the identity, so it can run off-host
+// (on a laptop with a browser); the proxy's identity then decrypts the state.
+func TestConsentRecipientWithoutIdentity(t *testing.T) {
+	const tokenURL = "https://todoist.com/oauth/access_token"
+	fx := newConsentFixture(t, tokenURL, "https://ai.todoist.net/mcp")
+	noID := writeFile(t, fx.dir, "offhost.yaml", strings.Replace(mustRead(t, fx.cfgPath), filepath.Join(fx.dir, "age.key"), "/nonexistent/age.key", 1))
+	h := consentHygiene(t, fx.id)
+	s := &stubDeps{result: todoistResult(tokenURL)}
+	var stdout bytes.Buffer
+	if code := runConsent([]string{"--config", noID, "--provider", "todoist", "--recipient", fx.id.Recipient().String()}, &stdout, h, s.deps()); code != exitOK {
+		t.Fatalf("code = %d; stderr %s", code, h.Output())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want nothing", stdout.String())
+	}
+	assertState(t, fx, filepath.Join(fx.stateDir, "todoist.age"))
+
+	// Without --recipient, the same config fails on the missing identity before the browser step.
+	s = &stubDeps{result: todoistResult(tokenURL)}
+	if code := runConsent([]string{"--config", noID, "--provider", "todoist"}, &stdout, h, s.deps()); code != exitError || s.ran || !strings.Contains(h.Output(), "age_identity_file") {
+		t.Fatalf("code = %d ran = %v; stderr %s", code, s.ran, h.Output())
+	}
 }
 
 func TestConsentForcePrintsEnvelope(t *testing.T) {

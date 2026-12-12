@@ -24,6 +24,9 @@ func TestRunExitCodes(t *testing.T) {
 		{"help", []string{"help"}, exitOK, []string{"Usage:"}},
 		{"serve without flags", []string{"serve"}, exitUsage, []string{"--config is required"}},
 		{"consent without flags", []string{"consent"}, exitUsage, []string{"--config is required"}},
+		{"set-key without flags", []string{"set-key"}, exitUsage, []string{"mcp-auth-proxy set-key: --config is required"}},
+		{"recipient without flags", []string{"recipient"}, exitUsage, []string{"mcp-auth-proxy recipient: --config is required"}},
+		{"usage lists new subcommands", []string{"help"}, exitOK, []string{"set-key ", "recipient "}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

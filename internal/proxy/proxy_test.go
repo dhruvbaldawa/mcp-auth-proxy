@@ -536,7 +536,7 @@ func TestInvalidGrantAtStartup(t *testing.T) {
 		t.Fatal("a request without a credential reached the upstream")
 	}
 	res, body = hn.do(http.MethodGet, "/readyz", "", func(r *http.Request) { r.Header.Del("Authorization") })
-	if res.StatusCode != http.StatusServiceUnavailable || body != `{"ready":false,"providers":{"test":{"ready":false,"rotated":false,"persisted":false}}}`+"\n" {
+	if res.StatusCode != http.StatusServiceUnavailable || body != `{"ready":false,"providers":{"test":{"ready":false,"rotated":false}}}`+"\n" {
 		t.Fatalf("/readyz = %d %q", res.StatusCode, body)
 	}
 	if ep.count() != 1 {
@@ -551,10 +551,18 @@ func TestInvalidGrantAtStartup(t *testing.T) {
 func TestHealthAndReadiness(t *testing.T) {
 	up := newUpstream(t, ok)
 	cfg := staticConfig(up.url(), "")
+	// persisted is reported only after a rotation: a provider that never
+	// rotated has no rotated token whose persistence could be in question.
 	for _, tc := range []struct {
 		name               string
 		rotated, persisted bool
-	}{{"no rotation", false, false}, {"rotated, persisted", true, true}, {"rotated, not persisted", true, false}} {
+		wantEntry          string
+	}{
+		{"no rotation", false, false, `{"ready":true,"rotated":false}`},
+		{"no rotation ignores persisted", false, true, `{"ready":true,"rotated":false}`},
+		{"rotated, persisted", true, true, `{"ready":true,"rotated":true,"persisted":true}`},
+		{"rotated, not persisted", true, false, `{"ready":true,"rotated":true,"persisted":false}`},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hn := serveProviders(t, nil, func(*testutil.Hygiene) []Provider {
 				return []Provider{{Config: cfg, InboundToken: fakeInbound,
@@ -570,16 +578,9 @@ func TestHealthAndReadiness(t *testing.T) {
 				t.Fatal("health request not logged with decision health")
 			}
 			res, body = hn.do(http.MethodGet, "/readyz", "", noAuth)
-			var got struct {
-				Ready     bool
-				Providers map[string]providerHealth
-			}
-			if err := json.Unmarshal([]byte(body), &got); err != nil {
-				t.Fatal(err)
-			}
-			want := providerHealth{Ready: true, Rotated: tc.rotated, Persisted: tc.persisted}
-			if res.StatusCode != http.StatusOK || !got.Ready || len(got.Providers) != 1 || got.Providers["test"] != want {
-				t.Fatalf("/readyz = %d %+v, want 200 with test %+v", res.StatusCode, got, want)
+			want := `{"ready":true,"providers":{"test":` + tc.wantEntry + `}}` + "\n"
+			if res.StatusCode != http.StatusOK || body != want {
+				t.Fatalf("/readyz = %d %q, want 200 %q", res.StatusCode, body, want)
 			}
 		})
 	}
@@ -1041,7 +1042,7 @@ func TestReadinessPerProvider(t *testing.T) {
 		}
 	})
 	res, body := hn.do(http.MethodGet, "/readyz", "", func(r *http.Request) { r.Header.Del("Authorization") })
-	want := `{"ready":false,"providers":{"alpha":{"ready":true,"rotated":false,"persisted":false},"beta":{"ready":false,"rotated":true,"persisted":false}}}` + "\n"
+	want := `{"ready":false,"providers":{"alpha":{"ready":true,"rotated":false},"beta":{"ready":false,"rotated":true,"persisted":false}}}` + "\n"
 	if res.StatusCode != http.StatusServiceUnavailable || body != want {
 		t.Fatalf("/readyz = %d %q, want 503 %q", res.StatusCode, body, want)
 	}

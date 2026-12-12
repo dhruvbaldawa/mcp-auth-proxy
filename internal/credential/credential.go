@@ -63,6 +63,7 @@ var (
 	ErrStaleGeneration  = errors.New("credential: forced refresh refused: credential already replaced")
 	ErrForceRateLimited = errors.New("credential: forced refresh refused: rate limited")
 	ErrNotRefreshable   = errors.New("credential: static credential cannot be refreshed")
+	ErrNoKey            = errors.New("credential: static provider has no key; run set-key")
 )
 
 // Token client, forced-refresh and failed-refresh limits.
@@ -161,15 +162,15 @@ type Deps struct {
 	Logger *slog.Logger
 }
 
-// New builds the Source c describes from the provider's loaded secrets. For
-// oauth2, refreshToken is the token the provider starts from (see
-// rotation.Load); it is ignored for static credentials.
-func New(c config.Credential, sec config.ProviderSecrets, refreshToken string, d Deps) (Source, error) {
+// New builds the Source c describes from the provider's loaded secrets and
+// the secret it starts from: for oauth2 the refresh token (rotation.Load), for
+// static the key (rotation.LoadStatic; "" means none yet, so not ready).
+func New(c config.Credential, sec config.ProviderSecrets, secret string, d Deps) (Source, error) {
 	switch c.Type {
 	case config.CredentialStatic:
-		return NewStatic(*c.Static, sec.StaticValue), nil
+		return NewStatic(*c.Static, secret), nil
 	case config.CredentialOAuth2Refresh:
-		return NewOAuth2(*c.OAuth2, sec.ClientSecret, refreshToken, d), nil
+		return NewOAuth2(*c.OAuth2, sec.ClientSecret, secret, d), nil
 	default:
 		return nil, fmt.Errorf("%w: unknown credential type", config.ErrInvalid)
 	}

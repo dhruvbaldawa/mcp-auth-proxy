@@ -1,12 +1,13 @@
-// ABOUTME: Proxy-owned encrypted token state: seals the v1 envelope to the age PQ
-// ABOUTME: recipient, writes it atomically, loads it at startup, tracks rotated/persisted.
+// ABOUTME: Proxy-owned encrypted credential state: seals v1 envelopes (refresh token or
+// ABOUTME: static key) to age PQ recipients, writes atomically, loads at startup, tracks rotation.
 
-// Package rotation owns each provider's encrypted refresh-token state. Seal
-// turns a v1 envelope into binary age ciphertext and Open reverses it;
-// WriteAtomic replaces the state file without ever leaving a partial file
-// behind; Load picks the token a provider starts from (state file, else the
-// optional seed); Handler joins Seal and WriteAtomic as the credential's
-// OnRotate hook and records the state /readyz reports.
+// Package rotation owns each provider's encrypted credential state. Seal
+// (SealStaticKey) turns a v1 envelope into binary age ciphertext and Open
+// (OpenStaticKey) reverses it; WriteAtomic replaces the state file without
+// ever leaving a partial file behind; Load picks the refresh token a provider
+// starts from (state file, else the optional seed), and LoadStatic does the
+// same for a static key; Handler joins Seal and WriteAtomic as the
+// credential's OnRotate hook and records the state /readyz reports.
 package rotation
 
 import (
@@ -43,7 +44,8 @@ var (
 	ErrSeal  = errors.New("rotation: sealing the state failed")
 	ErrWrite = errors.New("rotation: writing the state file failed")
 	// ErrDecrypt means the state file is not age ciphertext the identity can open.
-	ErrDecrypt = errors.New("rotation: the age identity cannot decrypt the state file")
+	// The usual cause is a file sealed off-host to another recipient.
+	ErrDecrypt = errors.New("rotation: the age identity cannot decrypt the state file; if it was sealed with --recipient, check that it matches the output of mcp-auth-proxy recipient")
 	// ErrNoState means a provider has neither a state file nor a seed.
 	ErrNoState = errors.New("rotation: no state file and no refresh_token_file seed")
 	// ErrDirSync is returned by WriteAtomic when the file was renamed into
@@ -62,6 +64,21 @@ func Seal(recipients []age.Recipient, e envelope.Envelope) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return seal(recipients, plain)
+}
+
+// SealStaticKey encodes s as a v1 static-key envelope and encrypts it to
+// recipients as binary age, like Seal. Errors never contain the key.
+func SealStaticKey(recipients []age.Recipient, s envelope.StaticKey) ([]byte, error) {
+	plain, err := envelope.EncodeStaticKey(s)
+	if err != nil {
+		return nil, err
+	}
+	return seal(recipients, plain)
+}
+
+// seal encrypts plain to recipients as binary age.
+func seal(recipients []age.Recipient, plain []byte) ([]byte, error) {
 	var buf bytes.Buffer
 	w, err := age.Encrypt(&buf, recipients...)
 	if err != nil {
@@ -79,20 +96,39 @@ func Seal(recipients []age.Recipient, e envelope.Envelope) ([]byte, error) {
 // Open decrypts a state file's bytes with id and strictly decodes the v1
 // envelope inside. It is pure. Errors never contain the refresh token.
 func Open(id age.Identity, data []byte) (envelope.Envelope, error) {
+	plain, err := decrypt(id, data)
+	if err != nil {
+		return envelope.Envelope{}, err
+	}
+	return envelope.Decode(plain)
+}
+
+// OpenStaticKey decrypts a static provider's state file with id and strictly
+// decodes the static-key envelope inside. It is pure. Errors never contain the key.
+func OpenStaticKey(id age.Identity, data []byte) (envelope.StaticKey, error) {
+	plain, err := decrypt(id, data)
+	if err != nil {
+		return envelope.StaticKey{}, err
+	}
+	return envelope.DecodeStaticKey(plain)
+}
+
+// decrypt opens age ciphertext with id, returning at most maxStateSize bytes.
+func decrypt(id age.Identity, data []byte) ([]byte, error) {
 	r, err := age.Decrypt(bytes.NewReader(data), id)
 	if err != nil {
-		return envelope.Envelope{}, ErrDecrypt
+		return nil, ErrDecrypt
 	}
 	// age authenticates each chunk as it is read, so a read error is a
 	// tampered or truncated file.
 	plain, err := io.ReadAll(io.LimitReader(r, maxStateSize+1))
 	if err != nil {
-		return envelope.Envelope{}, ErrDecrypt
+		return nil, ErrDecrypt
 	}
 	if len(plain) > maxStateSize {
-		return envelope.Envelope{}, fmt.Errorf("%w: decrypted state larger than %d bytes", envelope.ErrMalformed, maxStateSize)
+		return nil, fmt.Errorf("%w: decrypted state larger than %d bytes", envelope.ErrMalformed, maxStateSize)
 	}
-	return envelope.Decode(plain)
+	return plain, nil
 }
 
 // Load returns the refresh token oauth2 provider p starts from. The state
@@ -133,6 +169,37 @@ func Load(p config.Provider, id age.Identity, stateFile string, readFile func(st
 		return envelope.RefreshToken{}, fmt.Errorf("provider %s: credential.refresh_token_file: %w", p.Name, err)
 	}
 	return rt, nil
+}
+
+// LoadStatic returns the key static provider p starts from, or "" when it has
+// none yet (the provider then reports not-ready until set-key writes one and
+// the proxy restarts). The state file wins when it exists: id must decrypt it
+// and the envelope must be bound to p. Only when it does not exist is the
+// optional value_file seed read. An existing state file with no identity
+// configured is an error, so a key written by set-key is never silently
+// ignored. readFile is os.ReadFile in production.
+func LoadStatic(p config.Provider, id *age.HybridIdentity, stateFile string, readFile func(string) ([]byte, error)) (string, error) {
+	data, err := readFile(stateFile)
+	switch {
+	case err == nil && id == nil:
+		return "", fmt.Errorf("provider %s: state file %s exists but no age_identity_file is configured to decrypt it", p.Name, stateFile)
+	case err == nil:
+		s, err := OpenStaticKey(id, data)
+		if err == nil {
+			err = envelope.CheckStaticBinding(s, p)
+		}
+		if err != nil {
+			return "", fmt.Errorf("provider %s: state file %s: %w", p.Name, stateFile, err)
+		}
+		return s.Key, nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return "", fmt.Errorf("provider %s: reading the state file: %w", p.Name, err)
+	}
+	seed := p.Credential.Static.ValueFile
+	if seed == "" {
+		return "", nil
+	}
+	return config.LoadSecretFile(readFile, "providers."+p.Name+".credential.value_file", seed)
 }
 
 // WriteAtomic replaces path with data. It writes a 0600 temp file in path's

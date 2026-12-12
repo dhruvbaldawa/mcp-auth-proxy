@@ -1,5 +1,5 @@
-// ABOUTME: Tests for the static source and for New's dispatch on the
-// ABOUTME: provider's credential type.
+// ABOUTME: Tests for the static source (with and without a key) and for New's
+// ABOUTME: dispatch on the provider's credential type.
 
 package credential
 
@@ -38,12 +38,31 @@ func TestStatic(t *testing.T) {
 	}
 }
 
+// TestStaticWithoutKey: a static provider with no key yet is not ready,
+// injects nothing, and offers no empty needle (which would match every response).
+func TestStaticWithoutKey(t *testing.T) {
+	s := NewStatic(config.Static{Header: "X-Api-Key", Format: "Token {{value}}"}, "")
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://upstream.example/mcp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gen, err := s.Apply(context.Background(), req); !errors.Is(err, ErrNoKey) || gen != 0 || len(req.Header) != 0 {
+		t.Fatalf("Apply without key: gen=%d err=%v headers=%v", gen, err, req.Header)
+	}
+	if err := s.Mint(context.Background()); err != nil || s.Ready() {
+		t.Fatalf("Mint=%v Ready=%v; want nil and not ready", err, s.Ready())
+	}
+	if n := s.Needles(); len(n) != 0 {
+		t.Fatalf("Needles = %q, want none", n)
+	}
+}
+
 func TestNew(t *testing.T) {
 	t.Run("static", func(t *testing.T) {
 		newHarness(t, fakeStatic)
 		c := config.Credential{Type: config.CredentialStatic,
 			Static: &config.Static{Header: "Authorization", Format: config.DefaultStaticFormat}}
-		s, err := New(c, config.ProviderSecrets{StaticValue: fakeStatic}, "", Deps{})
+		s, err := New(c, config.ProviderSecrets{}, fakeStatic, Deps{})
 		if err != nil {
 			t.Fatal(err)
 		}

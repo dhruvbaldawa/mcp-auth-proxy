@@ -1,5 +1,5 @@
 // ABOUTME: CLI entry point for mcp-auth-proxy: subcommand dispatch and usage.
-// ABOUTME: consent is wired in consent.go and serve in serve.go.
+// ABOUTME: Each subcommand is wired in its own file (serve, consent, setkey, recipient).
 
 // Command mcp-auth-proxy is a credential-injecting, allowlisting reverse proxy
 // for remote MCP servers. main only wires; dispatch lives in run.
@@ -29,7 +29,7 @@ func main() {
 }
 
 // run dispatches a subcommand and returns the process exit code.
-// stdout is reserved for machine-readable output (consent's JSON);
+// stdout is reserved for machine-readable output (consent's JSON, recipient's key);
 // all human-facing text goes to stderr.
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
@@ -39,6 +39,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "consent":
 		return runConsent(args[1:], stdout, stderr, defaultConsentDeps())
+	case "set-key":
+		return runSetKey(args[1:], stderr, defaultSetKeyDeps())
+	case "recipient":
+		return runRecipient(args[1:], stdout, stderr, os.ReadFile)
 	case "serve":
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 		defer stop()
@@ -64,7 +68,9 @@ Usage:
   mcp-auth-proxy <subcommand> [flags]
 
 Subcommands:
-  serve     run the proxy
-  consent   authorize an oauth2_refresh provider and write its encrypted state
+  serve      run the proxy
+  consent    authorize an oauth2_refresh provider and write its encrypted state
+  set-key    read a static provider's API key from stdin and write its encrypted state
+  recipient  print the age recipient that consent and set-key --recipient seal to
 `, version)
 }

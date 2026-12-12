@@ -7,7 +7,8 @@
 //	 "token_url":"…","client_id":"…","scopes":["…"],"refresh_token":"…",
 //	 "rotated_at":"…","seq":3}
 //
-// All functions are pure. Errors never contain the refresh token.
+// and the static-key envelope set-key writes (static.go). All functions are
+// pure. Errors never contain the refresh token or the key.
 package envelope
 
 import (
@@ -32,7 +33,7 @@ const (
 
 // Named errors, matched with errors.Is.
 var (
-	ErrMalformed          = errors.New("malformed refresh-token envelope")
+	ErrMalformed          = errors.New("malformed envelope")
 	ErrUnsupportedVersion = errors.New("unsupported envelope version")
 	ErrUnknownKind        = errors.New("unknown envelope kind")
 	ErrClientSecret       = errors.New("envelope must not contain client_secret")
@@ -97,7 +98,7 @@ func Encode(e Envelope) ([]byte, error) {
 // Decode parses a v1 envelope strictly: one JSON object, exact member names,
 // no duplicates (in any case), no unknown members, no trailing data.
 func Decode(data []byte) (Envelope, error) {
-	if err := checkMembers(data); err != nil {
+	if err := checkMembers(data, members); err != nil {
 		return Envelope{}, err
 	}
 	var e Envelope
@@ -110,11 +111,11 @@ func Decode(data []byte) (Envelope, error) {
 	return e, nil
 }
 
-// checkMembers scans the top-level object and rejects client_secret, unknown
-// or duplicate member names, and anything after the object. encoding/json
+// checkMembers scans the top-level object and rejects client_secret, member
+// names not in allowed, duplicates, and anything after the object. encoding/json
 // matches names case-insensitively and keeps the last duplicate, so this
 // check runs before Unmarshal to make the decode exact.
-func checkMembers(data []byte) error {
+func checkMembers(data []byte, allowed []string) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return fmt.Errorf("%w: not a JSON object", ErrMalformed)
@@ -130,7 +131,7 @@ func checkMembers(data []byte) error {
 		switch {
 		case folded == "client_secret":
 			return ErrClientSecret
-		case !slices.Contains(members, name):
+		case !slices.Contains(allowed, name):
 			return fmt.Errorf("%w: unknown member %q", ErrMalformed, truncate(name))
 		case seen[folded]:
 			return fmt.Errorf("%w: duplicate member %q", ErrMalformed, name)

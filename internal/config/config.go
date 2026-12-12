@@ -72,9 +72,11 @@ type Config struct {
 	Listen string
 	// AgeIdentityFile holds the post-quantum age identity that decrypts and
 	// (through its derived recipient) encrypts every provider's state file.
-	// It is required when any provider uses oauth2_refresh.
+	// It is required when any provider uses oauth2_refresh, or is static
+	// without a value_file seed.
 	AgeIdentityFile string
-	// StateDir holds one encrypted state file per oauth2 provider (StatePath).
+	// StateDir holds one encrypted state file per provider (StatePath): the
+	// refresh-token envelope, or the static key set-key wrote.
 	StateDir string
 	// AllowInsecureLoopback permits http:// URLs whose host is 127.0.0.1,
 	// localhost or [::1]. It exists for tests and never permits other hosts.
@@ -139,7 +141,9 @@ type OAuth2 struct {
 
 // Static configures a static credential injected as Header: Format.
 type Static struct {
-	Header    string
+	Header string
+	// ValueFile is an optional seed, read only when the provider's state
+	// file (written by set-key) does not exist.
 	ValueFile string
 	Format    string
 }

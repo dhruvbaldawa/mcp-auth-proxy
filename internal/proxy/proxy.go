@@ -214,15 +214,18 @@ func healthz(w http.ResponseWriter, _ *http.Request) {
 	_, _ = io.WriteString(w, "ok\n")
 }
 
-// providerHealth is one provider's entry in the /readyz body.
+// providerHealth is one provider's entry in the /readyz body. Persisted is
+// nil (omitted) until the provider has rotated: before that there is no
+// rotated token whose persistence could be reported.
 type providerHealth struct {
-	Ready     bool `json:"ready"`
-	Rotated   bool `json:"rotated"`
-	Persisted bool `json:"persisted"`
+	Ready     bool  `json:"ready"`
+	Rotated   bool  `json:"rotated"`
+	Persisted *bool `json:"persisted,omitempty"`
 }
 
 // readyz is 200 only while every provider's credential is ready, else 503,
-// with a JSON body {ready, providers: {name: {ready, rotated, persisted}}}.
+// with a JSON body {ready, providers: {name: {ready, rotated[, persisted]}}};
+// persisted appears only once rotated is true.
 func readyz(providers []Provider) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		all := true
@@ -231,7 +234,11 @@ func readyz(providers []Provider) http.Handler {
 			rotated, persisted := p.Rotation()
 			ready := p.Credential.Ready()
 			all = all && ready
-			each[p.Config.Name] = providerHealth{ready, rotated, persisted}
+			ph := providerHealth{Ready: ready, Rotated: rotated}
+			if rotated {
+				ph.Persisted = &persisted
+			}
+			each[p.Config.Name] = ph
 		}
 		body, _ := json.Marshal(struct {
 			Ready     bool                      `json:"ready"`

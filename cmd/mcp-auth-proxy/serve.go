@@ -122,7 +122,9 @@ func buildServer(ctx context.Context, cfgPath string, log *slog.Logger, d serveD
 }
 
 // buildProvider returns provider p's credential source, inbound token and
-// rotation state. An oauth2 provider starts from its decrypted state file, or
+// rotation state. A static provider starts from the key in its decrypted
+// state file, else its optional value_file seed, else no key (not ready). An
+// oauth2 provider starts from its decrypted state file, or
 // the optional seed when there is none (rotation.Load), and its rotation
 // handler seals to the identity's recipient starting from that envelope's
 // seq, so seq keeps increasing across restarts.
@@ -130,7 +132,14 @@ func buildProvider(cfg config.Config, p config.Provider, sec config.Secrets, log
 	ps := sec.Providers[p.Name]
 	pp := proxy.Provider{Config: p, InboundToken: ps.InboundToken}
 	if p.Credential.Type != config.CredentialOAuth2Refresh {
-		src, err := credential.New(p.Credential, ps, "", credential.Deps{Logger: log})
+		key, err := rotation.LoadStatic(p, sec.Identity, cfg.StatePath(p.Name), d.readFile)
+		if err != nil {
+			return proxy.Provider{}, err
+		}
+		if key == "" {
+			log.Warn("static provider has no key; /readyz reports not ready until set-key writes one and the proxy restarts")
+		}
+		src, err := credential.New(p.Credential, ps, key, credential.Deps{Logger: log})
 		pp.Credential = src
 		return pp, err
 	}

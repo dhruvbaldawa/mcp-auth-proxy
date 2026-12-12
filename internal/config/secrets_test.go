@@ -1,5 +1,5 @@
 // ABOUTME: Tests for LoadSecrets via a fake reader: the PQ identity, per-provider
-// ABOUTME: trimming, distinct inbound tokens, failures, and redaction of Secrets.
+// ABOUTME: trimming, distinct inbound tokens, unread seeds, failures, and redaction of Secrets.
 
 package config
 
@@ -74,7 +74,7 @@ func TestLoadSecretsMultiProvider(t *testing.T) {
 		t.Fatal("identity not loaded")
 	}
 	g, td, rw := s.Providers["google"], s.Providers["todoist"], s.Providers["readwise"]
-	if g.InboundToken != fakeInbound || g.ClientSecret != fakeClientSecret || g.StaticValue != "" {
+	if g.InboundToken != fakeInbound || g.ClientSecret != fakeClientSecret {
 		t.Fatal("google secrets untrimmed or misplaced")
 	}
 	if td.InboundToken != fakeInbound2 || td.ClientSecret != "" || rw.InboundToken != fakeInbound3 || rw.ClientSecret != "" {
@@ -107,17 +107,22 @@ func TestLoadSecretsSeedIsNotRead(t *testing.T) {
 	}
 }
 
-func TestLoadSecretsStatic(t *testing.T) {
+// TestLoadSecretsStaticSeedIsNotRead: a static provider's value_file is a
+// seed read only when its state file is absent (rotation.LoadStatic), so
+// LoadSecrets reads just the inbound token and a missing seed is no error.
+func TestLoadSecretsStaticSeedIsNotRead(t *testing.T) {
 	newHygiene(t)
-	s, err := LoadSecrets(mustParse(t, staticBase), fakeFS(map[string]string{
-		"/run/secrets/in":  fakeInbound,
-		"/run/secrets/key": fakeStatic + "\n",
-	}))
+	var read []string
+	files := fakeFS(map[string]string{"/run/secrets/in": fakeInbound})
+	s, err := LoadSecrets(mustParse(t, staticBase), func(p string) ([]byte, error) {
+		read = append(read, p)
+		return files(p)
+	})
 	if err != nil {
 		t.Fatalf("LoadSecrets: %v", err)
 	}
-	if s.Identity != nil || s.Providers["t"].StaticValue != fakeStatic || s.Providers["t"].InboundToken != fakeInbound {
-		t.Fatal("static secrets not loaded as expected")
+	if s.Identity != nil || s.Providers["t"].InboundToken != fakeInbound || len(read) != 1 {
+		t.Fatalf("read %v; want only the inbound token", read)
 	}
 }
 
@@ -201,38 +206,6 @@ func TestLoadSecretsFailures(t *testing.T) {
 			}
 			if tc.notExst != errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("errors.Is(err, fs.ErrNotExist) = %v, want %v", !tc.notExst, tc.notExst)
-			}
-		})
-	}
-}
-
-func TestLoadSecretsStaticFailures(t *testing.T) {
-	cfg := mustParse(t, staticBase)
-	cases := []struct {
-		name, value, mention string
-		notExist             bool
-	}{
-		{"missing", "", "providers.t.credential.value_file", true},
-		{"empty", "", "value_file /run/secrets/key: file is empty", false},
-		{"whitespace only", " \t\r\n", "value_file /run/secrets/key: file is empty", false},
-		// A newline or control character in the value would split the injected header.
-		{"inner newline", fakeStatic + "\nX-Evil: 1", "value_file /run/secrets/key: secret must be a single line", false},
-		{"control char", fakeStatic + "\x1b", "value_file /run/secrets/key: secret must be a single line", false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHygiene(t)
-			files := map[string]string{"/run/secrets/in": fakeInbound}
-			if !tc.notExist {
-				files["/run/secrets/key"] = tc.value
-			}
-			_, err := LoadSecrets(cfg, fakeFS(files))
-			if err == nil {
-				t.Fatal("LoadSecrets succeeded, want error")
-			}
-			h.Capture(err.Error())
-			if !strings.Contains(err.Error(), tc.mention) || errors.Is(err, fs.ErrNotExist) != tc.notExist {
-				t.Fatalf("error = %v, want one mentioning %q (not-exist %v)", err, tc.mention, tc.notExist)
 			}
 		})
 	}

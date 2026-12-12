@@ -245,6 +245,12 @@ func TestParseStatic(t *testing.T) {
 	if s := cfg.Providers[0].Credential.Static; s.Header != "X-Api-Key" || s.Format != "Token {{value}}" {
 		t.Fatalf("static = %+v", s)
 	}
+	// value_file is an optional seed; without it set-key's state file is the
+	// only source, so the identity is required.
+	cfg = mustParse(t, "age_identity_file: /run/secrets/age.key\n"+strings.Replace(staticBase, "      value_file: /run/secrets/key\n", "", 1))
+	if s := cfg.Providers[0].Credential.Static; s.ValueFile != "" || cfg.AgeIdentityFile == "" {
+		t.Fatalf("static without seed = %+v", s)
+	}
 }
 
 func TestParseLoopbackAllowance(t *testing.T) {
@@ -316,7 +322,8 @@ func TestParseRejections(t *testing.T) {
 		{"static key on oauth2", withCred("      value_file: /x"), ErrInvalid, "credential.value_file is not valid for type oauth2_refresh"},
 		{"oauth2 key on static", withStatic("      token_url: https://a.example.com/t"), ErrInvalid, "credential.token_url is not valid for type static"},
 		{"callback_port on static", withStatic("      callback_port: 8000"), ErrInvalid, "credential.callback_port is not valid for type static"},
-		{"static missing value_file", strings.Replace(staticBase, "      value_file: /run/secrets/key\n", "", 1), ErrInvalid, "value_file"},
+		// Without a value_file seed the key comes only from the encrypted state file.
+		{"static without value_file needs identity", strings.Replace(staticBase, "      value_file: /run/secrets/key\n", "", 1), ErrInvalid, "age_identity_file is required when a provider uses oauth2_refresh or a static provider has no value_file"},
 		{"static format without placeholder", withStatic("      format: Bearer"), ErrInvalid, "{{value}}"},
 		{"static format with newline", withStatic("      format: \"Bearer {{value}}\\r\\nX-Evil: 1\""), ErrInvalid, "control"},
 		{"static bad header", withStatic("      header: \"X Api\""), ErrInvalid, "header is not a valid header name"},

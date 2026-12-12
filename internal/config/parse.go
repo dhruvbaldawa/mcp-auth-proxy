@@ -238,7 +238,9 @@ func validate(raw rawConfig) (Config, error) {
 		if err != nil {
 			return Config{}, err
 		}
-		needIdentity = needIdentity || cred.Type == CredentialOAuth2Refresh
+		// A static provider without a value_file seed gets its key only from
+		// its encrypted state file (set-key), so it needs the identity too.
+		needIdentity = needIdentity || cred.Type == CredentialOAuth2Refresh || cred.Static.ValueFile == ""
 		routes, err := validateRoutes(where, rp.Routes, cfg.Providers, cfg.AllowInsecureLoopback)
 		if err != nil {
 			return Config{}, err
@@ -256,7 +258,7 @@ func validate(raw rawConfig) (Config, error) {
 		})
 	}
 	if needIdentity && cfg.AgeIdentityFile == "" {
-		return Config{}, fmt.Errorf("%w: age_identity_file is required when a provider uses oauth2_refresh", ErrInvalid)
+		return Config{}, fmt.Errorf("%w: age_identity_file is required when a provider uses oauth2_refresh or a static provider has no value_file", ErrInvalid)
 	}
 	return cfg, nil
 }
@@ -319,9 +321,6 @@ func validateCredential(where string, rc rawCredential, allowLoopback bool) (Cre
 			"callback_port": rc.CallbackPort != 0, "resource": rc.Resource != "",
 		}); err != nil {
 			return Credential{}, err
-		}
-		if rc.ValueFile == "" {
-			return Credential{}, fmt.Errorf("%w: %s.value_file is required", ErrInvalid, where)
 		}
 		if err := checkSecretPath(where+".value_file", rc.ValueFile); err != nil {
 			return Credential{}, err

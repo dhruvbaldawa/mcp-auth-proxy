@@ -320,7 +320,7 @@ func TestServeStartsFromStateFile(t *testing.T) {
 	addr := listenAddr(t, h)
 
 	status, body := call(t, http.MethodGet, "http://"+addr+"/readyz")
-	want := `{"ready":true,"providers":{"readwise":{"ready":true,"rotated":true,"persisted":true},"static":{"ready":true,"rotated":false,"persisted":false}}}` + "\n"
+	want := `{"ready":true,"providers":{"readwise":{"ready":true,"rotated":true,"persisted":true},"static":{"ready":true,"rotated":false}}}` + "\n"
 	if status != http.StatusOK || body != want {
 		t.Fatalf("/readyz = %d %q", status, body)
 	}

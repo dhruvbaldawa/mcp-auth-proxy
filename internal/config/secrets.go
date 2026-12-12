@@ -35,14 +35,13 @@ func (s Secrets) GoString() string { return s.String() }
 func (Secrets) LogValue() slog.Value { return slog.StringValue(redacted) }
 
 // ProviderSecrets holds one provider's secret values. Fields for files the
-// provider doesn't reference are empty. The refresh_token_file seed is not
-// here: it is read only when the provider's state file is absent.
+// provider doesn't reference are empty. The refresh_token_file and
+// value_file seeds are not here: each is read only when the provider's state
+// file is absent (rotation.Load, rotation.LoadStatic).
 type ProviderSecrets struct {
 	InboundToken string
 	// ClientSecret is empty for public oauth2 clients.
 	ClientSecret string
-	// StaticValue is the static credential value substituted into Format.
-	StaticValue string
 }
 
 // String redacts all values.
@@ -104,8 +103,8 @@ func LoadIdentity(path string, readFile func(string) ([]byte, error)) (*age.Hybr
 	return id, nil
 }
 
-// LoadProviderSecrets reads one provider's inbound token and credential
-// secrets. Each value is stripped of surrounding whitespace and must be a
+// LoadProviderSecrets reads one provider's inbound token and, for oauth2,
+// its client secret. Each value is stripped of surrounding whitespace and must be a
 // non-empty single line of valid UTF-8 with no control characters, because
 // they end up in header values or form fields.
 func LoadProviderSecrets(p Provider, readFile func(string) ([]byte, error)) (ProviderSecrets, error) {
@@ -123,9 +122,6 @@ func LoadProviderSecrets(p Provider, readFile func(string) ([]byte, error)) (Pro
 			}
 		}
 	case CredentialStatic:
-		if s.StaticValue, err = LoadSecretFile(readFile, key("credential.value_file"), p.Credential.Static.ValueFile); err != nil {
-			return ProviderSecrets{}, err
-		}
 	default:
 		return ProviderSecrets{}, fmt.Errorf("%w: unknown credential type", ErrInvalid)
 	}

@@ -83,11 +83,14 @@ type consentFlags struct {
 	params                     authParams
 	register, force            bool
 	port                       int
+	recipients                 recipientFlags
 }
 
 // runConsent runs the consent subcommand and returns the exit code. By
 // default the refresh token goes only into the provider's encrypted state
-// file; with --force the envelope (plus any client_secret) is printed to
+// file, sealed to the config's identity or, with --recipient, to a recipient
+// given on the command line (so consent can run where the identity is not,
+// and the ciphertext is copied to the proxy's state_dir); with --force the envelope (plus any client_secret) is printed to
 // stdout instead and no state is written. Human text goes to stderr.
 func runConsent(args []string, stdout, stderr io.Writer, d consentDeps) int {
 	fs := flag.NewFlagSet("consent", flag.ContinueOnError)
@@ -100,6 +103,7 @@ func runConsent(args []string, stdout, stderr io.Writer, d consentDeps) int {
 	fs.StringVar(&f.authURL, "auth-url", "", "authorization endpoint `URL` (overrides discovery)")
 	fs.IntVar(&f.port, "port", portUnset, "loopback callback `port`; 0 picks a free one (default: credential.callback_port, or a free port with --register)")
 	fs.BoolVar(&f.force, "force", false, "print the plaintext envelope to stdout instead of writing the encrypted state file")
+	f.recipients.register(fs)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
@@ -124,6 +128,11 @@ func runConsent(args []string, stdout, stderr io.Writer, d consentDeps) int {
 		return fail(exitUsage, errors.New("--provider is required"))
 	case f.port < portUnset || f.port > 65535:
 		return fail(exitUsage, errors.New("--port must be between 0 and 65535"))
+	case f.force && f.recipients.explicit():
+		return fail(exitUsage, errors.New("--force prints plaintext and seals nothing, so it can't be combined with --recipient or --recipient-file"))
+	}
+	if err := f.recipients.validate(); err != nil {
+		return fail(exitUsage, err)
 	}
 
 	data, err := d.readFile(f.cfgPath)
@@ -157,10 +166,11 @@ func runConsent(args []string, stdout, stderr io.Writer, d consentDeps) int {
 	if err := o.Validate(); err != nil {
 		return fail(exitUsage, err)
 	}
-	// Load the identity before the browser step, so a bad one fails first.
-	var id *age.HybridIdentity
+	// Resolve the recipients (the identity's, or --recipient's) before the
+	// browser step, so a bad one fails first.
+	var recipients []age.Recipient
 	if !f.force {
-		if id, err = config.LoadIdentity(cfg.AgeIdentityFile, d.readFile); err != nil {
+		if recipients, err = f.recipients.resolve(cfg, d.readFile); err != nil {
 			return fail(exitError, err)
 		}
 	}
@@ -207,7 +217,7 @@ func runConsent(args []string, stdout, stderr io.Writer, d consentDeps) int {
 		return fail(exitError, fmt.Errorf("the grant does not match provider %s's config, so serve would refuse it; no state was written (%w)", p.Name, err))
 	}
 	path := cfg.StatePath(p.Name)
-	if err := writeState(id, res.Envelope, path, d.writeState); err != nil {
+	if err := writeState(recipients, res.Envelope, path, d.writeState); err != nil {
 		return fail(exitError, err)
 	}
 	_, _ = fmt.Fprintf(stderr, "Wrote the encrypted state for provider %s to %s.\n", p.Name, path)
@@ -266,11 +276,11 @@ func callbackPort(flagPort int, register bool, configured int) (int, error) {
 	return 0, errors.New("--port is required: the client's redirect URI is bound to the port it was registered with; set credential.callback_port, or pass --port 0 for a client that accepts any loopback port (such as a Google desktop client)")
 }
 
-// writeState seals e (seq 0, no rotated_at: a fresh grant) to id's recipient
+// writeState seals e (seq 0, no rotated_at: a fresh grant) to recipients
 // and writes it to path with write (atomic in production).
-func writeState(id *age.HybridIdentity, e envelope.Envelope, path string, write func(string, []byte) error) error {
+func writeState(recipients []age.Recipient, e envelope.Envelope, path string, write func(string, []byte) error) error {
 	e.Seq, e.RotatedAt = 0, time.Time{}
-	data, err := rotation.Seal([]age.Recipient{id.Recipient()}, e)
+	data, err := rotation.Seal(recipients, e)
 	if err != nil {
 		return fmt.Errorf("sealing the state: %w", err)
 	}
