@@ -1026,6 +1026,41 @@ func TestInboundTokenAuthorizesOnlyItsProvider(t *testing.T) {
 	wantFailure(t, res, body, http.StatusNotFound, failNotFound)
 }
 
+func TestProviderObserverOverridesDeps(t *testing.T) {
+	up := newUpstream(t, ok)
+	a := staticConfig(up.url(), "")
+	a.Name, a.Routes[0].Prefix = "alpha", "/alpha"
+	b := staticConfig(up.url(), "")
+	b.Name, b.Routes[0].Prefix = "beta", "/beta"
+	alphaObs := &recorder{}
+	hn := serveProviders(t, nil, func(*testutil.Hygiene) []Provider {
+		return []Provider{
+			{Config: a, InboundToken: fakeInbound, Credential: credential.NewStatic(*a.Credential.Static, fakeStatic), Observer: alphaObs},
+			{Config: b, InboundToken: fakeInbound2, Credential: credential.NewStatic(*b.Credential.Static, fakeStatic)},
+		}
+	})
+	hn.do(http.MethodPost, "/alpha", listTools, nil)
+	// Another provider's token on alpha's route is still alpha's route event.
+	hn.do(http.MethodPost, "/alpha", listTools, func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+fakeInbound2) })
+	hn.do(http.MethodPost, "/beta", listTools, func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+fakeInbound2) })
+
+	routes := func(evs []obsEvent) []string {
+		var rs []string
+		for _, e := range evs {
+			rs = append(rs, e.kind+" "+e.route)
+		}
+		return rs
+	}
+	wantA := []string{"request_start /alpha", "upstream_start /alpha", "upstream_end /alpha", "request_end /alpha", "request_start /alpha", "request_end /alpha"}
+	if got := routes(alphaObs.snapshot()); !slices.Equal(got, wantA) {
+		t.Fatalf("alpha's observer saw %v, want %v", got, wantA)
+	}
+	wantB := []string{"request_start /beta", "upstream_start /beta", "upstream_end /beta", "request_end /beta"}
+	if got := routes(hn.obs.snapshot()); !slices.Equal(got, wantB) {
+		t.Fatalf("the Deps observer saw %v, want only beta's %v", got, wantB)
+	}
+}
+
 func TestReadinessPerProvider(t *testing.T) {
 	up := newUpstream(t, ok)
 	a := staticConfig(up.url(), "")

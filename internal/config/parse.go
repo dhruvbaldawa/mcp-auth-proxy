@@ -46,6 +46,12 @@ type rawConfig struct {
 	StateDir              string        `yaml:"state_dir"`
 	AllowInsecureLoopback bool          `yaml:"allow_insecure_loopback"`
 	Providers             []rawProvider `yaml:"providers"`
+	Telemetry             *rawTelemetry `yaml:"telemetry"`
+}
+
+type rawTelemetry struct {
+	Endpoint    string `yaml:"endpoint"`
+	HeadersFile string `yaml:"headers_file"`
 }
 
 type rawProvider struct {
@@ -260,7 +266,27 @@ func validate(raw rawConfig) (Config, error) {
 	if needIdentity && cfg.AgeIdentityFile == "" {
 		return Config{}, fmt.Errorf("%w: age_identity_file is required when a provider uses oauth2_refresh or a static provider has no value_file", ErrInvalid)
 	}
+	if raw.Telemetry != nil {
+		t, err := validateTelemetry(*raw.Telemetry, cfg.AllowInsecureLoopback)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.Telemetry = &t
+	}
 	return cfg, nil
+}
+
+// validateTelemetry checks the telemetry block: the endpoint follows S9 and
+// the headers file, if any, is an absolute path. A trailing slash on the
+// endpoint is dropped so signal paths join cleanly.
+func validateTelemetry(rt rawTelemetry, allowLoopback bool) (Telemetry, error) {
+	if err := CheckURL("telemetry.endpoint", rt.Endpoint, allowLoopback); err != nil {
+		return Telemetry{}, err
+	}
+	if err := checkSecretPath("telemetry.headers_file", rt.HeadersFile); err != nil {
+		return Telemetry{}, err
+	}
+	return Telemetry{Endpoint: strings.TrimSuffix(rt.Endpoint, "/"), HeadersFile: rt.HeadersFile}, nil
 }
 
 // validateCredential checks one provider's credential block; where is its

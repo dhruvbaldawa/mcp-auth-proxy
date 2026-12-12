@@ -56,10 +56,14 @@ func logRequests(log *slog.Logger, now func() time.Time) func(http.Handler) http
 			sw := &statusWriter{ResponseWriter: w, rec: rec}
 			defer func() {
 				latency := now().Sub(start)
+				// The observed context (carrying the request's span, if any) is
+				// the log context, so an exported log line has the trace id.
+				logCtx := r.Context()
 				if rec.obsCtx != nil {
 					rec.obs.RequestEnd(rec.obsCtx, rec.request(), rec.decision, rec.status, latency)
+					logCtx = rec.obsCtx
 				}
-				log.LogAttrs(r.Context(), slog.LevelInfo, "request",
+				log.LogAttrs(logCtx, slog.LevelInfo, "request",
 					slog.String("provider", rec.provider),
 					slog.String("route", truncate(rec.route)),
 					slog.String("method", truncate(rec.method)),

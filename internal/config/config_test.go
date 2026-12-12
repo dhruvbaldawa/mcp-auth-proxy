@@ -266,6 +266,29 @@ func TestParseLoopbackAllowance(t *testing.T) {
 	}
 }
 
+func TestParseTelemetry(t *testing.T) {
+	if cfg := mustParse(t, minimal); cfg.Telemetry != nil {
+		t.Fatalf("no telemetry block: Telemetry = %+v, want nil", cfg.Telemetry)
+	}
+	cases := []struct {
+		name, yml string
+		want      Telemetry
+	}{
+		{"https with headers", minimal + "telemetry:\n  endpoint: https://otel.example.com/otlp/\n  headers_file: /run/secrets/otlp\n",
+			Telemetry{Endpoint: "https://otel.example.com/otlp", HeadersFile: "/run/secrets/otlp"}},
+		{"loopback with allowance", minimal + "allow_insecure_loopback: true\ntelemetry: {endpoint: \"http://127.0.0.1:4318\"}\n",
+			Telemetry{Endpoint: "http://127.0.0.1:4318"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := mustParse(t, tc.yml)
+			if cfg.Telemetry == nil || *cfg.Telemetry != tc.want {
+				t.Fatalf("Telemetry = %+v, want %+v", cfg.Telemetry, tc.want)
+			}
+		})
+	}
+}
+
 func TestParseRejections(t *testing.T) {
 	upstream := "        upstream: https://mcp.example.com/mcp"
 	withRoute := func(extra string) string { return strings.Replace(minimal, upstream, upstream+"\n"+extra, 1) }
@@ -370,6 +393,15 @@ func TestParseRejections(t *testing.T) {
 		{"dot segment", strings.Replace(minimal, "prefix: /a", "prefix: /a/../b", 1), ErrInvalid, "prefix must be an absolute, clean path"},
 		{"relative prefix", strings.Replace(minimal, "prefix: /a", "prefix: a", 1), ErrInvalid, "prefix must be an absolute, clean path"},
 		{"query in prefix", strings.Replace(minimal, "prefix: /a", "prefix: /a?x", 1), ErrInvalid, "prefix must be an absolute, clean path"},
+
+		// Telemetry.
+		{"telemetry without endpoint", minimal + "telemetry: {headers_file: /run/secrets/otlp}\n", ErrInvalid, "telemetry.endpoint is required"},
+		{"telemetry http endpoint", minimal + "telemetry: {endpoint: \"http://otel.example.com:4318\"}\n", ErrInsecureURL, "telemetry.endpoint must use https"},
+		{"telemetry loopback without allowance", minimal + "telemetry: {endpoint: \"http://127.0.0.1:4318\"}\n", ErrInsecureURL, "allow_insecure_loopback"},
+		{"telemetry endpoint query", minimal + "telemetry: {endpoint: \"https://otel.example.com/?k=v\"}\n", ErrInvalid, "query"},
+		{"telemetry relative headers_file", minimal + "telemetry: {endpoint: \"https://otel.example.com\", headers_file: otlp}\n", ErrInvalid, "telemetry.headers_file must be an absolute path"},
+		{"telemetry unknown key", minimal + "telemetry: {endpoint: \"https://otel.example.com\", protocol: grpc}\n", ErrUnknownKey, "protocol"},
+		{"telemetry inline headers", minimal + "telemetry: {endpoint: \"https://otel.example.com\", headers: {authorization: x}}\n", ErrUnknownKey, "headers"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

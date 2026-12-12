@@ -1,5 +1,5 @@
-// ABOUTME: Wiring for the serve subcommand: config, secrets, one credential with
-// ABOUTME: encrypted state per provider, the proxy handler and server, graceful shutdown.
+// ABOUTME: Wiring for the serve subcommand: config, secrets, telemetry, one credential
+// ABOUTME: with encrypted state per provider, the proxy handler and server, graceful shutdown.
 
 package main
 
@@ -17,18 +17,25 @@ import (
 
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/config"
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/credential"
+	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/obs"
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/proxy"
 	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/rotation"
+	"github.com/dhruvbaldawa/mcp-auth-proxy/internal/telemetry"
 )
 
-// shutdownTimeout bounds the graceful drain after SIGTERM. It is under
+// shutdownTimeout bounds the graceful drain after SIGTERM, and
+// telemetryFlushTimeout the telemetry flush after it. Together they stay under
 // Docker's default 10s stop grace, so open streams are closed by us, not by SIGKILL.
-const shutdownTimeout = 8 * time.Second
+const (
+	shutdownTimeout       = 8 * time.Second
+	telemetryFlushTimeout = 1500 * time.Millisecond
+)
 
 // serveDeps are the serve subcommand's I/O edges, swapped in tests.
 type serveDeps struct {
 	readFile func(string) ([]byte, error)
 	listen   func(ctx context.Context, addr string) (net.Listener, error)
+	environ  func() []string
 	// tokenClient and transport are nil in production (package defaults).
 	tokenClient *http.Client
 	transport   http.RoundTripper
@@ -42,7 +49,18 @@ func defaultServeDeps() serveDeps {
 			var lc net.ListenConfig
 			return lc.Listen(ctx, "tcp", addr)
 		},
+		environ: os.Environ,
 	}
+}
+
+// server is what buildServer wires: the server and its listener, the logger
+// (stdout JSON, fanned out to OTel logs when telemetry is on) and the
+// telemetry flush (a no-op when telemetry is off).
+type server struct {
+	srv            *http.Server
+	ln             net.Listener
+	log            *slog.Logger
+	flushTelemetry func(context.Context) error
 }
 
 // runServe parses flags, builds the proxy from --config and serves until ctx
@@ -65,14 +83,21 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer, d se
 		return serveUsageError(stderr, "--config is required")
 	}
 
-	log := slog.New(slog.NewJSONHandler(stdout, nil))
-	srv, ln, err := buildServer(ctx, *cfgPath, log, d)
+	stdoutLog := slog.NewJSONHandler(stdout, nil)
+	s, err := buildServer(ctx, *cfgPath, stdoutLog, d)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "mcp-auth-proxy serve: %v\n", err)
 		return exitError
 	}
-	log.Info("serving", "listen", ln.Addr().String())
-	return serveUntilDone(ctx, srv, ln, log)
+	s.log.Info("serving", "listen", s.ln.Addr().String())
+	code := serveUntilDone(ctx, s.srv, s.ln, s.log)
+	fctx, cancel := context.WithTimeout(context.Background(), telemetryFlushTimeout)
+	defer cancel()
+	if err := s.flushTelemetry(fctx); err != nil {
+		// Only stdout: the OTel log exporter is what just failed.
+		slog.New(stdoutLog).Warn("telemetry flush failed; some data was not exported", "error", err.Error())
+	}
+	return code
 }
 
 // serveUsageError prints a usage error and returns exitUsage.
@@ -81,56 +106,90 @@ func serveUsageError(stderr io.Writer, msg string) int {
 	return exitUsage
 }
 
-// buildServer loads config and secrets, builds each provider's credential
-// (attempting a startup mint, which may fail without stopping startup:
-// /readyz reports it), the proxy handler and the server, and opens the listener.
-func buildServer(ctx context.Context, cfgPath string, log *slog.Logger, d serveDeps) (*http.Server, net.Listener, error) {
+// buildServer refuses OTLP header variables in the environment, loads config
+// and secrets, starts telemetry when the config has a telemetry block, builds
+// each provider's credential (attempting a startup mint, which may fail
+// without stopping startup: /readyz reports it), the proxy handler and the
+// server, and opens the listener. Logs go to stdoutLog, and also to OTel
+// when telemetry is on.
+func buildServer(ctx context.Context, cfgPath string, stdoutLog slog.Handler, d serveDeps) (s server, err error) {
+	if d.environ != nil {
+		if err := telemetry.CheckEnv(d.environ()); err != nil {
+			return server{}, err
+		}
+	}
 	data, err := d.readFile(cfgPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading config: %w", err)
+		return server{}, fmt.Errorf("reading config: %w", err)
 	}
 	cfg, err := config.Parse(data)
 	if err != nil {
-		return nil, nil, err
+		return server{}, err
 	}
 	sec, err := config.LoadSecrets(cfg, d.readFile)
 	if err != nil {
-		return nil, nil, err
+		return server{}, err
 	}
+
+	s = server{log: slog.New(stdoutLog), flushTelemetry: func(context.Context) error { return nil }}
+	observer := func(string) obs.Observer { return obs.Nop{} }
+	observeReady := func(string, func() bool) {}
+	if cfg.Telemetry != nil {
+		tel, terr := telemetry.New(ctx, *cfg.Telemetry, sec.TelemetryHeaders, version)
+		if terr != nil {
+			return server{}, terr
+		}
+		// A later startup failure stops the exporters it started.
+		defer func() {
+			if err != nil {
+				_ = tel.Shutdown(context.Background())
+			}
+		}()
+		s.log = slog.New(slog.NewMultiHandler(stdoutLog, tel.LogHandler()))
+		s.flushTelemetry = tel.Shutdown
+		observer = tel.Observer
+		observeReady = tel.ObserveReady
+	}
+
 	providers := make([]proxy.Provider, 0, len(cfg.Providers))
 	for _, p := range cfg.Providers {
-		plog := log.With("provider", p.Name)
-		pp, err := buildProvider(cfg, p, sec, plog, d)
+		plog := s.log.With("provider", p.Name)
+		pp, err := buildProvider(cfg, p, sec, plog, observer(p.Name), d)
 		if err != nil {
-			return nil, nil, err
+			return server{}, err
 		}
 		if err := pp.Credential.Mint(ctx); err != nil {
 			// Refresh errors carry only their class.
 			plog.Warn("startup mint failed; /readyz reports not ready", "error", err.Error())
 		}
+		observeReady(p.Name, pp.Credential.Ready)
 		providers = append(providers, pp)
 	}
-	h, err := proxy.New(providers, proxy.Deps{Transport: d.transport, Logger: log, UserAgent: "mcp-auth-proxy/" + version})
+	h, err := proxy.New(providers, proxy.Deps{Transport: d.transport, Logger: s.log, UserAgent: "mcp-auth-proxy/" + version})
 	if err != nil {
-		return nil, nil, err
+		return server{}, err
 	}
-	ln, err := d.listen(ctx, cfg.Listen)
-	if err != nil {
-		return nil, nil, err
+	if cfg.Telemetry != nil {
+		h = telemetry.ExtractTraceContext(h)
 	}
-	return proxy.NewServer(cfg.Listen, h, log), ln, nil
+	if s.ln, err = d.listen(ctx, cfg.Listen); err != nil {
+		return server{}, err
+	}
+	s.srv = proxy.NewServer(cfg.Listen, h, s.log)
+	return s, nil
 }
 
-// buildProvider returns provider p's credential source, inbound token and
-// rotation state. A static provider starts from the key in its decrypted
-// state file, else its optional value_file seed, else no key (not ready). An
-// oauth2 provider starts from its decrypted state file, or
-// the optional seed when there is none (rotation.Load), and its rotation
+// buildProvider returns provider p's credential source, inbound token,
+// rotation state and observer (o, which also receives the credential's
+// refresh, rotation and readiness events). A static provider starts from the
+// key in its decrypted state file, else its optional value_file seed, else no
+// key (not ready). An oauth2 provider starts from its decrypted state file,
+// or the optional seed when there is none (rotation.Load), and its rotation
 // handler seals to the identity's recipient starting from that envelope's
 // seq, so seq keeps increasing across restarts.
-func buildProvider(cfg config.Config, p config.Provider, sec config.Secrets, log *slog.Logger, d serveDeps) (proxy.Provider, error) {
+func buildProvider(cfg config.Config, p config.Provider, sec config.Secrets, log *slog.Logger, o obs.Observer, d serveDeps) (proxy.Provider, error) {
 	ps := sec.Providers[p.Name]
-	pp := proxy.Provider{Config: p, InboundToken: ps.InboundToken}
+	pp := proxy.Provider{Config: p, InboundToken: ps.InboundToken, Observer: o}
 	if p.Credential.Type != config.CredentialOAuth2Refresh {
 		key, err := rotation.LoadStatic(p, sec.Identity, cfg.StatePath(p.Name), d.readFile)
 		if err != nil {
@@ -162,6 +221,7 @@ func buildProvider(cfg config.Config, p config.Provider, sec config.Secrets, log
 	src, err := credential.New(p.Credential, ps, rt.Token, credential.Deps{
 		Client:   d.tokenClient,
 		OnRotate: rot.OnRotate,
+		Observer: o,
 		Logger:   log,
 	})
 	if err != nil {

@@ -1,5 +1,5 @@
 // ABOUTME: Loads the secret files a Config references through an injected
-// ABOUTME: reader: the PQ age identity and each provider's tokens; values never appear in errors.
+// ABOUTME: reader: the PQ age identity, each provider's tokens and the telemetry headers; values never appear in errors.
 
 package config
 
@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
+	"strings"
 	"unicode/utf8"
 
 	"filippo.io/age"
@@ -23,6 +24,9 @@ type Secrets struct {
 	Identity *age.HybridIdentity
 	// Providers maps each provider's name to its secrets.
 	Providers map[string]ProviderSecrets
+	// TelemetryHeaders are the OTLP exporter's request headers from
+	// telemetry.headers_file; nil when there is none.
+	TelemetryHeaders map[string]string
 }
 
 // String redacts all values.
@@ -78,7 +82,49 @@ func LoadSecrets(cfg Config, readFile func(string) ([]byte, error)) (Secrets, er
 		owner[ps.InboundToken] = p.Name
 		s.Providers[p.Name] = ps
 	}
+	if cfg.Telemetry != nil && cfg.Telemetry.HeadersFile != "" {
+		h, err := LoadHeadersFile(readFile, "telemetry.headers_file", cfg.Telemetry.HeadersFile)
+		if err != nil {
+			return Secrets{}, err
+		}
+		s.TelemetryHeaders = h
+	}
 	return s, nil
+}
+
+// LoadHeadersFile reads a headers file (key names it in errors): one
+// "Name: value" per line, blank lines ignored. Names must be RFC 9110 tokens
+// and unique case-insensitively; values are trimmed and must be non-empty
+// UTF-8 without control characters. Errors give line numbers, never content.
+func LoadHeadersFile(readFile func(string) ([]byte, error), key, path string) (map[string]string, error) {
+	b, err := readFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", key, err)
+	}
+	headers := map[string]string{}
+	seen := map[string]bool{}
+	for i, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		name, value, ok := strings.Cut(line, ":")
+		value = strings.TrimSpace(value)
+		switch {
+		case !ok || !headerToken.MatchString(name):
+			return nil, fmt.Errorf("%s %s: line %d must be \"Name: value\" with a valid header name", key, path, i+1)
+		case value == "" || !utf8.ValidString(value) || strings.ContainsFunc(value, isControl):
+			return nil, fmt.Errorf("%s %s: line %d needs a non-empty value of valid UTF-8 without control characters", key, path, i+1)
+		case seen[strings.ToLower(name)]:
+			return nil, fmt.Errorf("%s %s: line %d repeats a header name", key, path, i+1)
+		}
+		seen[strings.ToLower(name)] = true
+		headers[name] = value
+	}
+	if len(headers) == 0 {
+		return nil, fmt.Errorf("%s %s: file has no headers", key, path)
+	}
+	return headers, nil
 }
 
 // LoadIdentity reads an age identity file and returns its single identity,

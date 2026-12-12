@@ -210,3 +210,63 @@ func TestLoadSecretsFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadSecretsTelemetryHeaders(t *testing.T) {
+	const fakeOTLP = "fake-otlp-auth-value-5d1f"
+	cfg := mustParse(t, minimal+"telemetry: {endpoint: \"https://otel.example.com\", headers_file: /run/secrets/otlp}\n")
+	_, idFile := identityFile(t)
+	files := func(headers string) map[string]string {
+		return map[string]string{"/run/secrets/age.key": idFile, "/run/secrets/in": fakeInbound, "/run/secrets/otlp": headers}
+	}
+
+	t.Run("parsed", func(t *testing.T) {
+		h := newHygiene(t, fakeOTLP)
+		s, err := LoadSecrets(cfg, fakeFS(files("\nAuthorization:  Bearer "+fakeOTLP+" \r\nX-Scope-OrgID: tenant-1\n\n")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]string{"Authorization": "Bearer " + fakeOTLP, "X-Scope-OrgID": "tenant-1"}
+		if fmt.Sprint(s.TelemetryHeaders) != fmt.Sprint(want) {
+			t.Fatalf("TelemetryHeaders = %d entries, want %d", len(s.TelemetryHeaders), len(want))
+		}
+		h.Capture(fmt.Sprintf("%v %+v %#v", s, s, s))
+	})
+
+	t.Run("no headers_file", func(t *testing.T) {
+		s, err := LoadSecrets(mustParse(t, minimal+"telemetry: {endpoint: \"https://otel.example.com\"}\n"), fakeFS(files("")))
+		if err != nil || s.TelemetryHeaders != nil {
+			t.Fatalf("TelemetryHeaders = %v, err = %v; want nil, nil", s.TelemetryHeaders, err)
+		}
+	})
+
+	rejections := []struct{ name, content, mention string }{
+		{"no colon", "Authorization Bearer " + fakeOTLP, "line 1 must be \"Name: value\""},
+		{"bad name", "Auth orization: " + fakeOTLP, "line 1 must be"},
+		{"empty value", "X-A: ok\nAuthorization:  \n", "line 2 needs a non-empty value"},
+		{"control char", "Authorization: " + fakeOTLP + "\x00", "line 1 needs"},
+		{"invalid utf8", "Authorization: " + fakeOTLP + "\xff", "line 1 needs"},
+		{"repeated name", "Authorization: " + fakeOTLP + "\nauthorization: " + fakeOTLP, "line 2 repeats"},
+		{"empty file", "\n\n", "file has no headers"},
+	}
+	for _, tc := range rejections {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHygiene(t, fakeOTLP)
+			_, err := LoadSecrets(cfg, fakeFS(files(tc.content)))
+			if err == nil {
+				t.Fatal("LoadSecrets succeeded, want error")
+			}
+			h.Capture(err.Error())
+			if !strings.Contains(err.Error(), "telemetry.headers_file /run/secrets/otlp: "+tc.mention) {
+				t.Fatalf("error %q does not mention %q", err, tc.mention)
+			}
+		})
+	}
+
+	t.Run("missing file", func(t *testing.T) {
+		f := files("")
+		delete(f, "/run/secrets/otlp")
+		if _, err := LoadSecrets(cfg, fakeFS(f)); !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "telemetry.headers_file") {
+			t.Fatalf("error = %v, want a not-exist error naming telemetry.headers_file", err)
+		}
+	})
+}

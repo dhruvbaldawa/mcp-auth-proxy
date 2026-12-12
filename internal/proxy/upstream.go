@@ -116,8 +116,8 @@ func newReverseProxy(rt config.Route, up *url.URL, cred credential.Source, d Dep
 				f = ue.f
 			} else {
 				// A custom ErrorHandler bypasses ErrorLog; the class carries no
-				// request data.
-				d.Logger.Warn("upstream request failed", "route", truncate(rt.Prefix), "class", upstreamErrorClass(err))
+				// request data. The request's context links an exported line to its trace.
+				d.Logger.WarnContext(r.Context(), "upstream request failed", "route", truncate(rt.Prefix), "class", upstreamErrorClass(err))
 			}
 			f.write(w, r)
 		},

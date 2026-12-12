@@ -82,6 +82,19 @@ type Config struct {
 	// localhost or [::1]. It exists for tests and never permits other hosts.
 	AllowInsecureLoopback bool
 	Providers             []Provider
+	// Telemetry is nil when the config has no telemetry block: nothing is
+	// exported and no exporter runs.
+	Telemetry *Telemetry
+}
+
+// Telemetry configures OTLP/HTTP export of traces, metrics and logs.
+type Telemetry struct {
+	// Endpoint is the collector's base URL (https, or loopback http with
+	// allow_insecure_loopback); signals go to <Endpoint>/v1/{traces,metrics,logs}.
+	Endpoint string
+	// HeadersFile optionally holds the exporter's request headers (such as
+	// collector auth), one "Name: value" per line; LoadSecrets reads it.
+	HeadersFile string
 }
 
 // Provider is one upstream credential with its own inbound token and routes.

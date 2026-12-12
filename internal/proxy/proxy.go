@@ -57,6 +57,9 @@ type Provider struct {
 	Credential credential.Source
 	// Rotation feeds /readyz; nil reports rotated=false, persisted=false.
 	Rotation RotationState
+	// Observer receives this provider's request and upstream events, so an
+	// exporter can label them by provider; nil means Deps.Observer.
+	Observer obs.Observer
 }
 
 // Deps are the proxy's I/O edges; zero values get defaults.
@@ -137,12 +140,16 @@ func New(providers []Provider, d Deps) (http.Handler, error) {
 		if p.Rotation == nil {
 			providers[i].Rotation = func() (bool, bool) { return false, false }
 		}
+		pd := d
+		if p.Observer != nil {
+			pd.Observer = p.Observer
+		}
 		for _, rt := range p.Config.Routes {
 			up, err := url.Parse(rt.Upstream)
 			if err != nil {
 				return nil, fmt.Errorf("proxy: route %s: upstream: %w", rt.Prefix, err)
 			}
-			h := chain(newReverseProxy(rt, up, p.Credential, d),
+			h := chain(newReverseProxy(rt, up, p.Credential, pd),
 				gateMethod(rt.AllowGetStream),
 				gateHeaders,
 				capBody,
@@ -150,7 +157,7 @@ func New(providers []Provider, d Deps) (http.Handler, error) {
 			)
 			// routed runs first, so a cross-provider 401 is logged and
 			// observed with the route it targeted.
-			h = routed(rt.Prefix, d.Observer, requireProvider(name, h))
+			h = routed(rt.Prefix, pd.Observer, requireProvider(name, h))
 			routes[rt.Prefix] = h
 			routes[rt.Prefix+"/"] = h
 		}
